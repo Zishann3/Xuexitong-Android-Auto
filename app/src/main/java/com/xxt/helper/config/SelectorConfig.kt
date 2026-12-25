@@ -111,6 +111,32 @@ object SelectorConfig {
         "再看一遍"
     )
 
+    /** 视频加载失败弹窗提示特征词 */
+    val VIDEO_LOAD_FAIL_KEYWORDS = listOf(
+        "视频加载失败",
+        "切换线路",
+        "检查网络连接",
+        "加载失败"
+    )
+
+    /** 视频加载失败弹窗「重试」按钮文本/描述关键词 */
+    val VIDEO_RETRY_BUTTON_KEYWORDS = listOf(
+        "重试",
+        "重新加载"
+    )
+
+    /** 播放页左下角恢复播放/暂停状态按钮优先匹配的 viewId（第二阶段可补充） */
+    val PLAYER_RESUME_PLAY_VIEW_IDS = listOf<String>()
+
+    /** 播放页左下角处于暂停态时的按钮文本/描述特征词 */
+    val PLAYER_RESUME_PLAY_KEYWORDS = listOf(
+        "播放",
+        "开始播放",
+        "继续播放",
+        "点击重试",
+        "重试"
+    )
+
     /** 匹配播放时间 MM:SS 或 HH:MM:SS（兼容 "03:15" 与 "03:15 / 12:30"） */
     val VIDEO_TIME_REGEX = Regex("""(?<!\d)(\d{1,2}:\d{2}(?::\d{2})?)(?!\d)""")
 
@@ -124,6 +150,19 @@ object SelectorConfig {
 
     /** 视频播放期间静默扫描弹窗题目的周期（毫秒） */
     const val POPUP_SCAN_INTERVAL_MS = 25_000L
+
+    /** 视频播放期间静默扫描加载失败弹窗的周期（毫秒） */
+    const val LOAD_FAIL_SCAN_INTERVAL_MS = 5_000L
+
+    /** 点击「重试」后等待切换线路并重新缓冲的随机时长范围（毫秒） */
+    const val VIDEO_RETRY_BUFFER_MIN_MS = 4_000L
+    const val VIDEO_RETRY_BUFFER_MAX_MS = 5_000L
+
+    /** 单节连续重试次数上限（达到后退回详情页重进） */
+    const val VIDEO_MAX_CONSECUTIVE_RETRIES = 5
+
+    /** 退回章节详情页后等待多久再重新点进视频（毫秒） */
+    const val VIDEO_REENTER_WAIT_MS = 5_000L
 
     // ================= 章节目录页 (IN_CATALOG) =================
     /** 目录页辅助识别关键词 */

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">学习通看课助手</string>
+    <string name="accessibility_service_label">学习通看课助手（无障碍）</string>
+    <string name="accessibility_service_description">辅助自动播放超星学习通课程视频、识别任务点状态、自动切节跳过测验页，并提供节点树抓取调试功能。</string>
+    <string name="status_enabled">已开启</string>
+    <string name="status_disabled">未开启</string>
+    <string name="status_installed">已安装</string>
+    <string name="status_not_installed">未安装</string>
+    <string name="btn_go_settings">去开启</string>
+    <string name="btn_manage">管理</string>
+    <string name="btn_launch_xxt">打开学习通</string>
+    <string name="btn_save">保存</string>
+    <string name="float_status_idle">待机</string>
+    <string name="float_btn_dump">抓取节点</string>
+    <string name="float_btn_start">开始</string>
+    <string name="float_btn_pause">暂停</string>
+</resources>

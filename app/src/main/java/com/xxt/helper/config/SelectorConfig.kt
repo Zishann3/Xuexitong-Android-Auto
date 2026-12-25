@@ -1,0 +1,191 @@
+package com.xxt.helper.config
+
+/**
+ * 集中式界面选择器与识别参数配置。
+ *
+ * 第一阶段使用合理的默认占位值；第二阶段拿到真机抓取的节点树与取色日志后，
+ * 只需集中更新本文件中的 viewId、关键词、相对坐标比例与色值阈值即可完成适配。
+ */
+object SelectorConfig {
+
+    // ================= 目标应用 =================
+    const val TARGET_PACKAGE = "com.chaoxing.mobile"
+
+    // ================= 章节详情页 (IN_DETAIL) =================
+    const val TASK_POINT_KEYWORD = "任务点"
+
+    /** 测验/答题页关键词（命中且无未完成视频任务时，直接点击下一节跳过） */
+    val QUIZ_KEYWORDS = listOf(
+        "章节测验",
+        "随堂练习",
+        "单选题",
+        "多选题",
+        "判断题",
+        "提交",
+        "重做"
+    )
+
+    /** 「下一节」按钮优先匹配的 viewId（第二阶段根据真实抓包补充） */
+    val NEXT_SECTION_VIEW_IDS = listOf<String>(
+        // 示例占位：如 "com.chaoxing.mobile:id/btn_next"
+    )
+
+    /** 「下一节」按钮文本/描述关键词 */
+    val NEXT_SECTION_KEYWORDS = listOf(
+        "下一节",
+        "下一章"
+    )
+
+    /** 详情页视频播放按钮/封面优先匹配的 viewId（第二阶段补充） */
+    val VIDEO_PLAY_VIEW_IDS = listOf<String>(
+        // 示例占位：如 "com.chaoxing.mobile:id/iv_play"
+    )
+
+    /** 详情页视频播放按钮文本/描述关键词 */
+    val VIDEO_PLAY_DESC_KEYWORDS = listOf(
+        "播放",
+        "开始播放",
+        "播放视频"
+    )
+
+    /** 详情页辅助识别关键词 */
+    val DETAIL_PAGE_HINT_KEYWORDS = listOf(
+        "任务点",
+        "下一节",
+        "上一节",
+        "章节测验",
+        "随堂练习"
+    )
+
+    /**
+     * 「任务点」左侧状态图标的默认采样区域偏移（dp）：
+     * 采样框中心位于 taskBounds.left - TASK_ICON_OFFSET_LEFT_DP，垂直居中于 taskBounds.centerY()。
+     */
+    const val TASK_ICON_OFFSET_LEFT_DP = 18f
+    const val TASK_ICON_SAMPLE_HALF_SIZE_DP = 9f
+
+    /** 调试模式额外探测的左侧偏移列表（dp），方便单次抓包对比多个距离的取色结果 */
+    val DEBUG_EXTRA_LEFT_OFFSETS_DP = listOf(12f, 24f, 36f)
+
+    /** 找不到明确播放控件时，在「任务点」文本下方偏移点击视频封面的默认距离（dp） */
+    const val VIDEO_COVER_OFFSET_BELOW_TASK_DP = 110f
+
+    /** 找不到「任务点」节点位置时的视频封面屏幕相对坐标兜底 */
+    const val VIDEO_COVER_FALLBACK_X_RATIO = 0.50f
+    const val VIDEO_COVER_FALLBACK_Y_RATIO = 0.36f
+
+    // ================= 横屏播放页 (PLAYING_VIDEO) =================
+    /** 视频内弹窗题目关键词（倒计时期间每 25 秒静默扫描一次） */
+    val POPUP_QUIZ_KEYWORDS = listOf(
+        "随堂测验",
+        "随堂练习",
+        "单选题",
+        "多选题",
+        "判断题",
+        "填空题",
+        "提交",
+        "请作答"
+    )
+
+    /** 播放页优先匹配的播放器/进度条/时间控件 viewId（第二阶段补充） */
+    val PLAYER_VIEW_IDS = listOf<String>(
+        // 示例占位：如 "com.chaoxing.mobile:id/tv_current_time"
+    )
+
+    /** 播放页左上角返回按钮优先匹配的 viewId（第二阶段补充） */
+    val PLAYER_BACK_VIEW_IDS = listOf<String>(
+        // 示例占位：如 "com.chaoxing.mobile:id/iv_back"
+    )
+
+    /** 播放页返回按钮描述关键词 */
+    val PLAYER_BACK_DESC_KEYWORDS = listOf(
+        "返回",
+        "退出全屏",
+        "Navigate up"
+    )
+
+    /** 播放结束/重播按钮关键词 */
+    val REPLAY_KEYWORDS = listOf(
+        "重播",
+        "重新播放",
+        "再看一遍"
+    )
+
+    /** 匹配播放时间 MM:SS 或 HH:MM:SS（兼容 "03:15" 与 "03:15 / 12:30"） */
+    val VIDEO_TIME_REGEX = Regex("""(?<!\d)(\d{1,2}:\d{2}(?::\d{2})?)(?!\d)""")
+
+    /** 轻点屏幕中央唤出控制栏的相对坐标比例 */
+    const val PLAYER_CENTER_X_RATIO = 0.50f
+    const val PLAYER_CENTER_Y_RATIO = 0.50f
+
+    /** 左上角返回按钮的相对坐标兜底（仅当无法找到返回节点且需要点击时使用） */
+    const val PLAYER_BACK_FALLBACK_X_RATIO = 0.05f
+    const val PLAYER_BACK_FALLBACK_Y_RATIO = 0.08f
+
+    /** 视频播放期间静默扫描弹窗题目的周期（毫秒） */
+    const val POPUP_SCAN_INTERVAL_MS = 25_000L
+
+    // ================= 章节目录页 (IN_CATALOG) =================
+    /** 目录页辅助识别关键词 */
+    val CATALOG_PAGE_HINT_KEYWORDS = listOf(
+        "章节",
+        "目录",
+        "课程章节",
+        "任务"
+    )
+
+    /** 目录列表容器 viewId（第二阶段补充） */
+    val CATALOG_LIST_VIEW_IDS = listOf<String>()
+
+    /** 目录章节行容器 viewId（第二阶段补充） */
+    val CATALOG_ITEM_VIEW_IDS = listOf<String>()
+
+    /** 目录任务点角标（橙色数字圆点 / 绿色对勾）viewId（第二阶段补充） */
+    val CATALOG_TASK_BADGE_VIEW_IDS = listOf<String>()
+
+    /** 匹配目录行内未完成任务数角标（如 "1"、"2"） */
+    val CATALOG_UNFINISHED_COUNT_REGEX = Regex("""^[1-9]\d?$""")
+
+    /** 目录页向上滚动（查看下方章节）的滑动起止比例 */
+    const val CATALOG_SCROLL_X_RATIO = 0.50f
+    const val CATALOG_SCROLL_START_Y_RATIO = 0.78f
+    const val CATALOG_SCROLL_END_Y_RATIO = 0.26f
+
+    /** 目录行内兜底取色区域（在行左右边缘扫描橙色圆点时的相对宽度比例） */
+    const val CATALOG_ROW_BADGE_RIGHT_RATIO_START = 0.80f
+    const val CATALOG_ROW_BADGE_RIGHT_RATIO_END = 0.96f
+    const val CATALOG_ROW_BADGE_LEFT_RATIO_START = 0.03f
+    const val CATALOG_ROW_BADGE_LEFT_RATIO_END = 0.16f
+
+    // ================= 拟人化手势与延迟参数 =================
+    const val CLICK_JITTER_PX = 10
+    const val CLICK_PRESS_MIN_MS = 60L
+    const val CLICK_PRESS_MAX_MS = 140L
+    const val ACTION_DELAY_MIN_MS = 2_000L
+    const val ACTION_DELAY_MAX_MS = 5_000L
+    const val SWIPE_DURATION_MIN_MS = 420L
+    const val SWIPE_DURATION_MAX_MS = 680L
+
+    // ================= 任务点颜色识别 HSV 阈值 =================
+    object ColorThresholds {
+        /** 过滤白/灰/黑背景像素的最小饱和度与明度 */
+        const val MIN_CHROMA_SATURATION = 0.25f
+        const val MIN_CHROMA_VALUE = 0.28f
+
+        /** 判定为橙色/绿色所需匹配的最小彩色像素占比与最少像素数 */
+        const val MIN_MATCH_PIXEL_RATIO = 0.06f
+        const val MIN_MATCH_PIXEL_COUNT = 8
+
+        /** 橙色（未完成任务点）HSV 范围：Hue 12°~52° */
+        const val ORANGE_HUE_MIN = 12f
+        const val ORANGE_HUE_MAX = 52f
+        const val ORANGE_SAT_MIN = 0.35f
+        const val ORANGE_VAL_MIN = 0.45f
+
+        /** 绿色（已完成任务点）HSV 范围：Hue 75°~168° */
+        const val GREEN_HUE_MIN = 75f
+        const val GREEN_HUE_MAX = 168f
+        const val GREEN_SAT_MIN = 0.25f
+        const val GREEN_VAL_MIN = 0.30f
+    }
+}

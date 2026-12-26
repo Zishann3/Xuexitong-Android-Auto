@@ -9,7 +9,10 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.Toast
+import com.xxt.helper.config.SelectorConfig
 import com.xxt.helper.ui.FloatingWindowManager
 import com.xxt.helper.util.ColorDetector
 import com.xxt.helper.util.HumanGesture
@@ -52,7 +55,6 @@ class CourseAccessibilityService : AccessibilityService() {
         instance = this
         Log.i(TAG, "CourseAccessibilityService connected")
 
-        humanGesture = HumanGesture(this)
         colorDetector = ColorDetector(this)
         nodeDumper = NodeDumper(this, colorDetector)
 
@@ -62,11 +64,20 @@ class CourseAccessibilityService : AccessibilityService() {
             onToggleRunClicked = { handleToggleRunClick() }
         )
 
+        humanGesture = HumanGesture(
+            service = this,
+            isTargetForeground = { isXuexitongInForeground() },
+            onSetOverlayPassThrough = { passThrough ->
+                floatingWindowManager.setTouchPassThrough(passThrough)
+            }
+        )
+
         automationEngine = AutomationEngine(
             service = this,
             scope = serviceScope,
             gesture = humanGesture,
             colorDetector = colorDetector,
+            isTargetForeground = { isXuexitongInForeground() },
             onStatusUpdate = { status -> floatingWindowManager.updateStatus(status) },
             onRunningChanged = { running -> floatingWindowManager.setRunningState(running) },
             onAlertVibrate = { vibrateAlert() }
@@ -115,6 +126,75 @@ class CourseAccessibilityService : AccessibilityService() {
     fun refreshFloatingWindow() {
         if (::floatingWindowManager.isInitialized) {
             floatingWindowManager.refreshOverlayWindowIfNeeded()
+        }
+    }
+
+    /**
+     * 前台包名白名单校验：
+     * 遍历 service.windows，按 layer 从高到低筛选最顶层的 TYPE_APPLICATION 窗口
+     * （自动跳过本应用自身的悬浮控制窗 floatRoot，保留本应用 MainActivity 及其他应用），
+     * 仅当最顶层应用窗口包名为 com.chaoxing.mobile 时返回 true。
+     */
+    fun isXuexitongInForeground(): Boolean {
+        val selfPkg = packageName
+        val appWindows = try {
+            windows
+                .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                .sortedByDescending { it.layer }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to inspect service.windows in isXuexitongInForeground", e)
+            emptyList()
+        }
+
+        for (window in appWindows) {
+            val root = window.root ?: continue
+            try {
+                val pkg = root.packageName?.toString().orEmpty()
+                if (pkg.isEmpty()) continue
+                if (pkg == selfPkg && isOwnFloatingOverlayRoot(root, selfPkg)) {
+                    // 跳过自身 TYPE_APPLICATION_OVERLAY 悬浮窗，避免遮挡误判
+                    continue
+                }
+                return pkg == SelectorConfig.TARGET_PACKAGE
+            } finally {
+                safeRecycle(root)
+            }
+        }
+
+        // 兜底：若 windows 列表暂时为空，检查 rootInActiveWindow
+        val activeRoot = rootInActiveWindow ?: return false
+        return try {
+            val pkg = activeRoot.packageName?.toString().orEmpty()
+            pkg == SelectorConfig.TARGET_PACKAGE
+        } finally {
+            safeRecycle(activeRoot)
+        }
+    }
+
+    private fun isOwnFloatingOverlayRoot(root: AccessibilityNodeInfo, selfPkg: String): Boolean {
+        val overlayRootId = "$selfPkg:id/floatRoot"
+        if (root.viewIdResourceName == overlayRootId) {
+            return true
+        }
+        val hits = try {
+            root.findAccessibilityNodeInfosByViewId(overlayRootId)
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val matched = hits.isNotEmpty()
+        for (node in hits) {
+            safeRecycle(node)
+        }
+        return matched
+    }
+
+    private fun safeRecycle(node: AccessibilityNodeInfo) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            try {
+                @Suppress("DEPRECATION")
+                node.recycle()
+            } catch (_: Exception) {
+            }
         }
     }
 

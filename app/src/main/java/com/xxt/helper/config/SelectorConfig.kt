@@ -108,7 +108,10 @@ object SelectorConfig {
     val REPLAY_KEYWORDS = listOf(
         "重播",
         "重新播放",
-        "再看一遍"
+        "再看一遍",
+        "已播完",
+        "播放结束",
+        "播放完成"
     )
 
     /** 视频加载失败弹窗提示特征词 */
@@ -144,6 +147,17 @@ object SelectorConfig {
     const val PLAYER_CENTER_X_RATIO = 0.50f
     const val PLAYER_CENTER_Y_RATIO = 0.50f
 
+    /** 横屏播放页安全唤出控制栏的中上方空白区坐标比例（避开底部控制条与左侧悬浮窗） */
+    const val PLAYER_SAFE_WAKE_X_RATIO = 0.50f
+    const val PLAYER_SAFE_WAKE_Y_RATIO = 0.35f
+
+    /** 唤出控制栏最小冷却间隔（毫秒），防止误触发播放器双击暂停 */
+    const val PLAYER_WAKE_TAP_COOLDOWN_MS = 3_000L
+
+    /** 停滞自救时若找不到带文字的播放按钮，兜底点击左下角播放/暂停区域的相对坐标比例 */
+    const val PLAYER_BOTTOM_LEFT_PLAY_X_RATIO = 0.06f
+    const val PLAYER_BOTTOM_LEFT_PLAY_Y_RATIO = 0.91f
+
     /** 左上角返回按钮的相对坐标兜底（仅当无法找到返回节点且需要点击时使用） */
     const val PLAYER_BACK_FALLBACK_X_RATIO = 0.05f
     const val PLAYER_BACK_FALLBACK_Y_RATIO = 0.08f
@@ -151,8 +165,30 @@ object SelectorConfig {
     /** 视频播放期间静默扫描弹窗题目的周期（毫秒） */
     const val POPUP_SCAN_INTERVAL_MS = 25_000L
 
-    /** 视频播放期间静默扫描加载失败弹窗的周期（毫秒） */
+    /** 视频播放期间静默扫描加载失败弹窗与视频内弹题的周期（毫秒） */
     const val LOAD_FAIL_SCAN_INTERVAL_MS = 5_000L
+
+    /** 播放期间定时随机进度校验的间隔范围（秒） */
+    const val VIDEO_VERIFY_INTERVAL_MIN_SEC = 45
+    const val VIDEO_VERIFY_INTERVAL_MAX_SEC = 75
+
+    /** 结尾二次确认：达到总时长 95% 或剩余不足 5 秒即视为播完 */
+    const val VIDEO_FINISH_PROGRESS_RATIO = 0.95
+    const val VIDEO_FINISH_REMAINING_THRESHOLD_SEC = 5
+
+    /** 结尾未满动态续播附加秒数与最大续播次数 */
+    const val VIDEO_END_EXTEND_EXTRA_SEC = 10
+    const val VIDEO_MAX_END_EXTENSIONS = 3
+
+    /** 进度停滞连续次数阈值与单章节停滞重进上限 */
+    const val VIDEO_STALL_REENTRY_THRESHOLD = 2
+    const val VIDEO_MAX_STALL_REENTRIES = 3
+
+    /** 前台包名白名单拦截后每 2 秒静默轮询一次 */
+    const val FOREGROUND_POLL_INTERVAL_MS = 2_000L
+
+    /** 手势完成后恢复悬浮窗可触摸状态的延迟（毫秒） */
+    const val OVERLAY_TOUCH_RESTORE_DELAY_MS = 150L
 
     /** 点击「重试」后等待切换线路并重新缓冲的随机时长范围（毫秒） */
     const val VIDEO_RETRY_BUFFER_MIN_MS = 4_000L

@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.graphics.Rect
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
@@ -26,8 +27,9 @@ import kotlin.random.Random
 
 /**
  * 核心自动看课协程状态机：
- * - IN_DETAIL     （章节详情页：测验跳过、任务点红绿取色分发）
- * - PLAYING_VIDEO （横屏播放页：读取时长倒计时 + 每 5 秒静默巡检加载失败重试 + 每 25 秒扫描弹窗题 + 播完返回）
+ * - 前台包名白名单保护（切离学习通自动挂起与暂停倒计时，切回自动恢复）
+ * - IN_DETAIL     （章节详情页：播完记忆/防重入优先分发、测验跳过、任务点红绿取色）
+ * - PLAYING_VIDEO （横屏播放页：每 5 秒静默扫失败弹窗与弹题 + 45~75 秒随机进度校准 + 停滞自救 + 结尾二次确认）
  * - IN_CATALOG    （章节目录页：定位橙色未完成圆点进入 / 满屏已完则向上滚动翻页）
  */
 class AutomationEngine(
@@ -35,6 +37,7 @@ class AutomationEngine(
     private val scope: CoroutineScope,
     private val gesture: HumanGesture,
     private val colorDetector: ColorDetector,
+    private val isTargetForeground: () -> Boolean,
     private val onStatusUpdate: (String) -> Unit,
     private val onRunningChanged: (Boolean) -> Unit,
     private val onAlertVibrate: () -> Unit
@@ -89,10 +92,16 @@ class AutomationEngine(
         object AbortPlaybackLoop : LoadFailOutcome()
     }
 
+    private sealed class StallCheckOutcome {
+        data class ContinueWithWait(val newWaitSec: Int) : StallCheckOutcome()
+        object FinishedThresholdReached : StallCheckOutcome()
+        object ReplayDetected : StallCheckOutcome()
+        object AbortPlaybackLoop : StallCheckOutcome()
+    }
+
     companion object {
         private const val TAG = "AutomationEngine"
         private const val MAX_TREE_DEPTH = 55
-        private const val RECOVERY_PROGRESS_CHECK_SEC = 15
         private const val MAX_PLAYS_PER_CHAPTER = 1
         private const val REPORT_WAIT_AFTER_FINISH_MS = 3_000L
         private const val NEXT_CHAPTER_VERIFY_DELAY_MS = 3_000L
@@ -122,8 +131,17 @@ class AutomationEngine(
     private var pendingDetailReenterWait = false
     private var lastConfirmedPlaySec: Int? = null
 
+    // 播放进度校验、防双击冷却与停滞自救状态
+    private var lastWakeTapTime: Long = 0L
+    private var lastVerifiedSec: Int = -1
+    private var stallCount: Int = 0
+    private var stallReentryCount: Int = 0
+    private var pendingStallReenterWait: Boolean = false
+
     val isRunning: Boolean
         get() = loopJob?.isActive == true
+
+    fun isXuexitongInForeground(): Boolean = isTargetForeground()
 
     fun toggle() {
         if (isRunning) {
@@ -135,14 +153,7 @@ class AutomationEngine(
 
     fun start() {
         if (isRunning) return
-        detailNoTaskRetryCount = 0
-        lastCatalogSignature = ""
-        catalogSameScreenCount = 0
-        consecutiveVideoReplays = 0
-        justFinishedVideo = false
-        chapterPlayCounts.clear()
-        consecutiveBackToCatalogCount = 0
-        resetSectionLoadFailState()
+        resetAllRuntimeState()
 
         onRunningChanged(true)
         onStatusUpdate("已启动，识别页面中...")
@@ -150,10 +161,14 @@ class AutomationEngine(
         loopJob = scope.launch(Dispatchers.Default) {
             try {
                 while (isActive) {
+                    if (!ensureXuexitongForeground()) {
+                        break
+                    }
+
                     val snapshot = captureScreenSnapshot()
                     if (snapshot == null || snapshot.packageName != SelectorConfig.TARGET_PACKAGE) {
-                        onStatusUpdate("等待切入学习通...")
-                        delay(2_000L)
+                        onStatusUpdate("已离开学习通，等待返回...")
+                        delay(SelectorConfig.FOREGROUND_POLL_INTERVAL_MS)
                         continue
                     }
 
@@ -166,8 +181,8 @@ class AutomationEngine(
                             delay(2_200L)
                         }
                         PageState.NOT_TARGET_APP -> {
-                            onStatusUpdate("等待切入学习通...")
-                            delay(2_000L)
+                            onStatusUpdate("已离开学习通，等待返回...")
+                            delay(SelectorConfig.FOREGROUND_POLL_INTERVAL_MS)
                         }
                     }
                 }
@@ -175,7 +190,7 @@ class AutomationEngine(
                 // 正常停止
             } catch (e: Exception) {
                 Log.e(TAG, "Automation loop unexpected error", e)
-                justFinishedVideo = false
+                resetPlaybackTransientState()
                 onStatusUpdate("运行异常，已暂停")
                 onRunningChanged(false)
             }
@@ -183,11 +198,56 @@ class AutomationEngine(
     }
 
     fun stop(statusText: String = "待机") {
-        justFinishedVideo = false
+        resetPlaybackTransientState()
+        stallReentryCount = 0
+        pendingStallReenterWait = false
+        resetSectionLoadFailState()
         loopJob?.cancel()
         loopJob = null
         onRunningChanged(false)
         onStatusUpdate(statusText)
+    }
+
+    private fun resetAllRuntimeState() {
+        detailNoTaskRetryCount = 0
+        lastCatalogSignature = ""
+        catalogSameScreenCount = 0
+        consecutiveVideoReplays = 0
+        justFinishedVideo = false
+        chapterPlayCounts.clear()
+        consecutiveBackToCatalogCount = 0
+        resetPlaybackTransientState()
+        resetChapterStallState()
+        resetSectionLoadFailState()
+    }
+
+    private fun resetPlaybackTransientState() {
+        justFinishedVideo = false
+        lastWakeTapTime = 0L
+        lastVerifiedSec = -1
+        stallCount = 0
+    }
+
+    private fun resetChapterStallState() {
+        lastVerifiedSec = -1
+        stallCount = 0
+        stallReentryCount = 0
+        pendingStallReenterWait = false
+    }
+
+    /**
+     * 前台包名白名单守卫：
+     * 若当前最顶层应用窗口不是学习通（com.chaoxing.mobile），暂停一切操作并每 2 秒静默轮询等待切回。
+     */
+    private suspend fun ensureXuexitongForeground(): Boolean {
+        if (!isRunning) return false
+        if (isXuexitongInForeground()) return true
+
+        onStatusUpdate("已离开学习通，等待返回...")
+        while (isRunning && !isXuexitongInForeground()) {
+            delay(SelectorConfig.FOREGROUND_POLL_INTERVAL_MS)
+        }
+        return isRunning
     }
 
     // ==================== 页面状态识别 ====================
@@ -234,11 +294,21 @@ class AutomationEngine(
     // ==================== IN_DETAIL（章节详情页） ====================
 
     private suspend fun handleDetailPage(snapshot: ScreenSnapshot) {
+        if (!ensureXuexitongForeground()) return
+
         if (pendingDetailReenterWait) {
             pendingDetailReenterWait = false
             justFinishedVideo = false
             onStatusUpdate("重试失败已退回，等待5秒重进...")
-            delay(SelectorConfig.VIDEO_REENTER_WAIT_MS)
+            delayWithForegroundPause(SelectorConfig.VIDEO_REENTER_WAIT_MS)
+            return
+        }
+
+        if (pendingStallReenterWait) {
+            pendingStallReenterWait = false
+            justFinishedVideo = false
+            onStatusUpdate("停滞已退回，等待5秒重进视频...")
+            delayWithForegroundPause(SelectorConfig.VIDEO_REENTER_WAIT_MS)
             return
         }
 
@@ -453,6 +523,7 @@ class AutomationEngine(
             if (newTitle.isNotEmpty() && newTitle != oldTitle) {
                 detailNoTaskRetryCount = 0
                 consecutiveBackToCatalogCount = 0
+                resetChapterStallState()
                 return
             }
 
@@ -475,6 +546,8 @@ class AutomationEngine(
             "Chapter title stayed \"$oldTitle\" after $maxAttempts clicks, backing out to catalog"
         )
         resetSectionLoadFailState()
+        resetChapterStallState()
+        if (!ensureXuexitongForeground()) return
         val backOk = service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
         if (!backOk) {
             val snapshot = captureScreenSnapshot()
@@ -531,14 +604,78 @@ class AutomationEngine(
 
     // ==================== PLAYING_VIDEO（横屏全屏播放页） ====================
 
+    /**
+     * 安全读取视频播放进度（返回 Pair(currentSec, totalSec)）：
+     * 1. 先静默扫描当前窗口节点，兼容解析 mm:ss 与 hh:mm:ss
+     * 2. 仅在静默读不到时间时，且距上次唤出点击已超过 3000ms 冷却期，才轻点横屏中上方安全空白区 (0.50, 0.35)
+     * 3. 等待 500ms 后重新解析一次，避免双击误暂停与误触控制栏/悬浮窗
+     */
+    private suspend fun readVideoProgressSafely(): Pair<Int, Int>? {
+        if (!isXuexitongInForeground()) return null
+
+        // 1. 先静默读取（不点击屏幕）
+        val silentSnapshot = captureScreenSnapshot()
+        if (silentSnapshot != null && silentSnapshot.packageName == SelectorConfig.TARGET_PACKAGE) {
+            val silentProgress = extractVideoProgress(silentSnapshot)
+            if (silentProgress != null && silentProgress.totalSec > 0) {
+                return silentProgress.currentSec to silentProgress.totalSec
+            }
+        }
+
+        // 2. 防双击暂停冷却检查：距上次唤出点击不足 3000ms 绝不重复点击屏幕
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastWakeTapTime < SelectorConfig.PLAYER_WAKE_TAP_COOLDOWN_MS) {
+            Log.d(TAG, "Skip wake tap: within ${SelectorConfig.PLAYER_WAKE_TAP_COOLDOWN_MS}ms cooldown")
+            return null
+        }
+
+        if (!isXuexitongInForeground()) return null
+        lastWakeTapTime = now
+        val tapped = gesture.clickRatio(
+            SelectorConfig.PLAYER_SAFE_WAKE_X_RATIO,
+            SelectorConfig.PLAYER_SAFE_WAKE_Y_RATIO
+        )
+        if (!tapped) return null
+
+        delay(500L)
+        if (!isRunning || !isXuexitongInForeground()) return null
+
+        val afterTapSnapshot = captureScreenSnapshot() ?: return null
+        if (afterTapSnapshot.packageName != SelectorConfig.TARGET_PACKAGE) return null
+        val afterProgress = extractVideoProgress(afterTapSnapshot)
+        return if (afterProgress != null && afterProgress.totalSec > 0) {
+            afterProgress.currentSec to afterProgress.totalSec
+        } else {
+            null
+        }
+    }
+
+    private fun isProgressFinished(currentSec: Int, totalSec: Int): Boolean {
+        if (totalSec <= 0) return false
+        val remaining = (totalSec - currentSec).coerceAtLeast(0)
+        return currentSec >= (totalSec * SelectorConfig.VIDEO_FINISH_PROGRESS_RATIO).toInt() ||
+            remaining < SelectorConfig.VIDEO_FINISH_REMAINING_THRESHOLD_SEC
+    }
+
+    private fun randomVerifyIntervalSec(): Int {
+        return (SelectorConfig.VIDEO_VERIFY_INTERVAL_MIN_SEC..SelectorConfig.VIDEO_VERIFY_INTERVAL_MAX_SEC).random()
+    }
+
     private suspend fun handlePlayingVideo() {
+        if (!ensureXuexitongForeground()) return
         onStatusUpdate("播放页: 读取视频时长...")
 
-        var progress: VideoProgress? = null
+        // 新进入一次全屏播放会话：重置会话级停滞检测变量（保留单章节 stallReentryCount）
+        lastVerifiedSec = -1
+        stallCount = 0
+
+        var initialProgress: VideoProgress? = null
         var recoveredWaitSec: Int? = null
         var replayDetected = false
 
         for (attempt in 1..3) {
+            if (!ensureXuexitongForeground()) return
+
             when (val failOutcome = tryHandleVideoLoadFailDialog()) {
                 LoadFailOutcome.AbortPlaybackLoop -> return
                 LoadFailOutcome.ReplayDetected -> {
@@ -568,22 +705,26 @@ class AutomationEngine(
                 break
             }
 
-            // 轻点屏幕中央唤出隐藏的进度控制栏
-            gesture.clickRatio(
-                SelectorConfig.PLAYER_CENTER_X_RATIO,
-                SelectorConfig.PLAYER_CENTER_Y_RATIO
-            )
-            delay(750L)
+            val readPair = readVideoProgressSafely()
+            if (readPair != null) {
+                val parsed = VideoProgress(currentSec = readPair.first, totalSec = readPair.second)
+                initialProgress = parsed
+                lastVerifiedSec = parsed.currentSec
+                stallCount = 0
+                onVideoProgressObserved(parsed)
+                break
+            }
 
-            when (val failAfterTap = tryHandleVideoLoadFailDialog()) {
+            // 唤出后再顺便检查一次是否刚好出现加载失败弹窗、弹题或重播按钮
+            when (val failAfterRead = tryHandleVideoLoadFailDialog()) {
                 LoadFailOutcome.AbortPlaybackLoop -> return
                 LoadFailOutcome.ReplayDetected -> {
                     replayDetected = true
                     break
                 }
                 is LoadFailOutcome.RetriedAndRecovered -> {
-                    if (failAfterTap.newWaitSec != null) {
-                        recoveredWaitSec = failAfterTap.newWaitSec
+                    if (failAfterRead.newWaitSec != null) {
+                        recoveredWaitSec = failAfterRead.newWaitSec
                         break
                     }
                     continue
@@ -591,196 +732,243 @@ class AutomationEngine(
                 LoadFailOutcome.NoDialog -> Unit
             }
 
-            val controlSnapshot = captureScreenSnapshot() ?: return
-            if (hasAnyKeyword(controlSnapshot, SelectorConfig.POPUP_QUIZ_KEYWORDS)) {
+            val postSnapshot = captureScreenSnapshot() ?: return
+            if (hasAnyKeyword(postSnapshot, SelectorConfig.POPUP_QUIZ_KEYWORDS)) {
                 handlePopupQuizDetected()
                 return
             }
-            if (hasAnyKeyword(controlSnapshot, SelectorConfig.REPLAY_KEYWORDS)) {
+            if (hasAnyKeyword(postSnapshot, SelectorConfig.REPLAY_KEYWORDS)) {
                 replayDetected = true
                 break
             }
 
-            progress = extractVideoProgress(controlSnapshot)
-            if (progress != null && progress.totalSec > 0) {
-                onVideoProgressObserved(progress)
-                break
-            }
-
             if (attempt < 3) {
-                delay(2_200L)
+                delay(3_200L)
             }
         }
 
         if (replayDetected) {
-            justFinishedVideo = true
-            resetSectionLoadFailState()
-            exitVideoPlayer("检测到重播，返回详情页")
+            finishVideoAndExit("检测到重播，返回详情页")
             return
         }
 
         val bufferSec = AppPrefs.getVideoExtraBufferSec(service)
         val initialWaitSec: Int? = when {
             recoveredWaitSec != null -> recoveredWaitSec
-            progress != null && progress.totalSec > 0 -> {
-                if (progress.remainingSec <= 1) {
-                    justFinishedVideo = true
-                    resetSectionLoadFailState()
-                    exitVideoPlayer("播放完毕，返回详情页")
+            initialProgress != null && initialProgress.totalSec > 0 -> {
+                if (isProgressFinished(initialProgress.currentSec, initialProgress.totalSec)) {
+                    finishVideoAndExit("播放完毕，返回详情页")
                     return
                 }
-                progress.remainingSec + bufferSec
+                initialProgress.remainingSec + bufferSec
             }
             else -> null
         }
 
         if (initialWaitSec != null) {
-            runCountdownAndFinishPlayback(initialWaitSec)
+            runCountdownAndFinishPlayback(initialWaitSec = initialWaitSec, endExtendCount = 0)
             return
         }
 
-        // 未能解析出进度条时长（例如第一阶段尚未适配时间节点 ID），静默监控并每 5 秒巡检加载失败弹窗
-        val loadFailScanSec = (SelectorConfig.LOAD_FAIL_SCAN_INTERVAL_MS / 1_000L).toInt().coerceAtLeast(3)
+        // 未能解析出进度条时长（兜底监控）：支持前台白名单暂停，每 5 秒静默巡检加载失败弹窗与视频弹题
+        val scanIntervalSec = (SelectorConfig.LOAD_FAIL_SCAN_INTERVAL_MS / 1_000L).toInt().coerceAtLeast(3)
         val monitorTotalSec = (SelectorConfig.POPUP_SCAN_INTERVAL_MS / 1_000L).toInt().coerceAtLeast(10)
-        var sinceLoadFailScan = 0
+        var secLeft = monitorTotalSec
+        var sinceSilentScan = 0
 
-        for (secLeft in monitorTotalSec downTo 1) {
-            if (!isRunning) return
+        while (secLeft > 0 && isRunning) {
+            if (!ensureXuexitongForeground()) return
             onStatusUpdate("播放中(待校准时长) ${secLeft}s")
             delay(1_000L)
-            sinceLoadFailScan++
+            secLeft--
+            sinceSilentScan++
 
-            if (sinceLoadFailScan >= loadFailScanSec) {
-                sinceLoadFailScan = 0
+            if (sinceSilentScan >= scanIntervalSec && isRunning) {
+                sinceSilentScan = 0
                 when (val outcome = tryHandleVideoLoadFailDialog()) {
                     LoadFailOutcome.AbortPlaybackLoop -> return
                     LoadFailOutcome.ReplayDetected -> {
-                        justFinishedVideo = true
-                        resetSectionLoadFailState()
-                        exitVideoPlayer("检测到重播，返回详情页")
+                        finishVideoAndExit("检测到重播，返回详情页")
                         return
                     }
                     is LoadFailOutcome.RetriedAndRecovered -> {
                         if (outcome.newWaitSec != null) {
-                            runCountdownAndFinishPlayback(outcome.newWaitSec)
+                            runCountdownAndFinishPlayback(initialWaitSec = outcome.newWaitSec, endExtendCount = 0)
                             return
                         }
                     }
                     LoadFailOutcome.NoDialog -> Unit
                 }
-            }
-        }
 
-        val checkSnapshot = captureScreenSnapshot() ?: return
-        if (hasAnyKeyword(checkSnapshot, SelectorConfig.POPUP_QUIZ_KEYWORDS)) {
-            handlePopupQuizDetected()
-        } else if (hasAnyKeyword(checkSnapshot, SelectorConfig.REPLAY_KEYWORDS)) {
-            justFinishedVideo = true
-            resetSectionLoadFailState()
-            exitVideoPlayer("检测到重播，返回详情页")
+                val checkSnapshot = captureScreenSnapshot() ?: return
+                if (hasAnyKeyword(checkSnapshot, SelectorConfig.POPUP_QUIZ_KEYWORDS)) {
+                    handlePopupQuizDetected()
+                    return
+                }
+                if (hasAnyKeyword(checkSnapshot, SelectorConfig.REPLAY_KEYWORDS)) {
+                    finishVideoAndExit("检测到重播，返回详情页")
+                    return
+                }
+            }
         }
     }
 
     /**
-     * 执行视频倒计时等待，结束后二次确认播放完毕并退出全屏。
+     * 执行视频动态倒计时等待 + 结尾二次确认（防假播完漏刷）：
+     * - 倒计时归零后必须先调用 readVideoProgressSafely() / 检测重播按钮确认进度 >= 95% 或剩余 < 5s
+     * - 若进度未满，按 (totalSec - currentSec) + 10 秒动态续播（最多续播 3 次）
      */
-    private suspend fun runCountdownAndFinishPlayback(initialWaitSec: Int) {
+    private suspend fun runCountdownAndFinishPlayback(
+        initialWaitSec: Int,
+        endExtendCount: Int = 0
+    ) {
         val finishedCountdown = runVideoCountdownWithPopupScan(initialWaitSec)
         if (!finishedCountdown) {
             return
         }
 
+        if (!ensureXuexitongForeground()) return
+
         // 倒计时结束后先检查是否正好弹出加载失败弹窗
         when (val endFail = tryHandleVideoLoadFailDialog()) {
             LoadFailOutcome.AbortPlaybackLoop -> return
             LoadFailOutcome.ReplayDetected -> {
-                consecutiveVideoReplays = 0
-                justFinishedVideo = true
-                resetSectionLoadFailState()
-                exitVideoPlayer("播放完毕，返回详情页")
+                finishVideoAndExit("播放完毕，返回详情页")
                 return
             }
             is LoadFailOutcome.RetriedAndRecovered -> {
-                if (endFail.newWaitSec != null && endFail.newWaitSec > 5) {
-                    runCountdownAndFinishPlayback(endFail.newWaitSec)
+                if (endFail.newWaitSec != null && endFail.newWaitSec > SelectorConfig.VIDEO_FINISH_REMAINING_THRESHOLD_SEC) {
+                    runCountdownAndFinishPlayback(
+                        initialWaitSec = endFail.newWaitSec,
+                        endExtendCount = endExtendCount
+                    )
                     return
                 }
             }
             LoadFailOutcome.NoDialog -> Unit
         }
 
-        // 倒计时结束后轻点屏幕确认是否播放完毕
-        onStatusUpdate("确认视频播放完毕...")
-        gesture.clickRatio(
-            SelectorConfig.PLAYER_CENTER_X_RATIO,
-            SelectorConfig.PLAYER_CENTER_Y_RATIO
-        )
-        delay(750L)
+        // 结尾二次确认：先检查重播/结束提示或安全读取当前进度
+        onStatusUpdate("结尾二次确认进度...")
+        val preEndSnapshot = captureScreenSnapshot()
+        if (preEndSnapshot != null && preEndSnapshot.packageName == SelectorConfig.TARGET_PACKAGE) {
+            if (hasAnyKeyword(preEndSnapshot, SelectorConfig.POPUP_QUIZ_KEYWORDS)) {
+                handlePopupQuizDetected()
+                return
+            }
+            if (hasAnyKeyword(preEndSnapshot, SelectorConfig.REPLAY_KEYWORDS)) {
+                finishVideoAndExit("播放完毕，返回详情页")
+                return
+            }
+        }
 
-        val endSnapshot = captureScreenSnapshot() ?: return
-        if (hasAnyKeyword(endSnapshot, SelectorConfig.POPUP_QUIZ_KEYWORDS)) {
-            handlePopupQuizDetected()
+        val endPair = readVideoProgressSafely()
+        val postEndSnapshot = captureScreenSnapshot()
+        if (postEndSnapshot != null && postEndSnapshot.packageName == SelectorConfig.TARGET_PACKAGE) {
+            if (hasAnyKeyword(postEndSnapshot, SelectorConfig.POPUP_QUIZ_KEYWORDS)) {
+                handlePopupQuizDetected()
+                return
+            }
+            if (hasAnyKeyword(postEndSnapshot, SelectorConfig.REPLAY_KEYWORDS)) {
+                finishVideoAndExit("播放完毕，返回详情页")
+                return
+            }
+        }
+
+        if (endPair != null) {
+            val (currentSec, totalSec) = endPair
+            if (isProgressFinished(currentSec, totalSec)) {
+                onVideoProgressObserved(VideoProgress(currentSec, totalSec))
+                finishVideoAndExit("播放完毕，返回详情页")
+                return
+            }
+
+            // 进度明显未达标（未达 95% 且剩余 >= 5 秒）：先走一次停滞检测，再按 (totalSec - currentSec) + 10 秒动态续播
+            when (evaluateProgressAndRescueStall(currentSec, totalSec)) {
+                StallCheckOutcome.AbortPlaybackLoop -> return
+                StallCheckOutcome.ReplayDetected,
+                StallCheckOutcome.FinishedThresholdReached -> {
+                    finishVideoAndExit("播放完毕，返回详情页")
+                    return
+                }
+                is StallCheckOutcome.ContinueWithWait -> Unit
+            }
+
+            if (endExtendCount < SelectorConfig.VIDEO_MAX_END_EXTENSIONS) {
+                val nextExtendIndex = endExtendCount + 1
+                val extendWaitSec = (totalSec - currentSec).coerceAtLeast(0) +
+                    SelectorConfig.VIDEO_END_EXTEND_EXTRA_SEC
+                Log.i(
+                    TAG,
+                    "Video end progress incomplete ($currentSec/$totalSec), dynamic extend #$nextExtendIndex for ${extendWaitSec}s"
+                )
+                onStatusUpdate("进度未满，动态续播")
+                delay(1_000L)
+                runCountdownAndFinishPlayback(
+                    initialWaitSec = extendWaitSec,
+                    endExtendCount = nextExtendIndex
+                )
+                return
+            }
+
+            // 已续播 3 次仍未达 95%（可能是视频元数据总时长异常），避免无限卡死直接退出
+            Log.w(
+                TAG,
+                "Reached max end extensions (${SelectorConfig.VIDEO_MAX_END_EXTENSIONS}) at $currentSec/$totalSec, exiting"
+            )
+            finishVideoAndExit("续播达上限，返回详情页")
             return
         }
 
-        val endReplay = hasAnyKeyword(endSnapshot, SelectorConfig.REPLAY_KEYWORDS)
-        val endProgress = extractVideoProgress(endSnapshot)
-        if (endProgress != null && endProgress.totalSec > 0) {
-            onVideoProgressObserved(endProgress)
-        }
-        if (!endReplay &&
-            endProgress != null &&
-            endProgress.remainingSec > 5 &&
-            consecutiveVideoReplays < 2
-        ) {
-            // 缓冲或卡顿导致尚未播完，继续下一轮等待
-            consecutiveVideoReplays++
-            onStatusUpdate("仍有剩余 ${formatDuration(endProgress.remainingSec)}，继续等待")
-            delay(1_500L)
-            return
-        }
-
-        consecutiveVideoReplays = 0
-        justFinishedVideo = true
-        resetSectionLoadFailState()
-        exitVideoPlayer("播放完毕，返回详情页")
+        // 未能读出时间且无重播/报错弹窗：已走完完整倒计时，确认结束返回
+        finishVideoAndExit("播放完毕，返回详情页")
     }
 
     /**
-     * 播放倒计时循环：
-     * - 每 5 秒静默扫描一次视频加载失败弹窗（跨多窗口检测 AlertDialog）
-     * - 触发自动重试时立即暂停倒计时、点击重试、缓冲 4~5 秒并重新解析时间覆盖剩余倒计时
-     * - 每 25 秒静默扫描一次是否出现视频内弹窗题目
-     * 返回 true 表示正常走完倒计时（或提前检测到重播）；返回 false 表示因弹窗暂停、退回详情页或切出页面中断。
+     * 播放倒计时主循环（动态校准 + 前台白名单守卫 + 停滞自救）：
+     * - 离开学习通时自动暂停倒计时，每 2 秒静默等待切回后自动恢复
+     * - 每 5 秒静默扫描一次「视频加载失败」弹窗与视频内弹题关键词（不点屏幕）
+     * - 每 45~75 秒随机执行一次 readVideoProgressSafely() 动态重算剩余倒计时并检测停滞
      */
     private suspend fun runVideoCountdownWithPopupScan(initialWaitSec: Int): Boolean {
-        val loadFailScanEverySec = (SelectorConfig.LOAD_FAIL_SCAN_INTERVAL_MS / 1_000L)
+        val silentScanEverySec = (SelectorConfig.LOAD_FAIL_SCAN_INTERVAL_MS / 1_000L)
             .toInt()
             .coerceAtLeast(3)
-        val popupScanEverySec = (SelectorConfig.POPUP_SCAN_INTERVAL_MS / 1_000L)
-            .toInt()
-            .coerceAtLeast(loadFailScanEverySec)
 
         var remaining = initialWaitSec
-        var sinceLoadFailScan = 0
-        var sincePopupScan = 0
-        var sinceRecoveryProgressCheck = 0
+        var sinceSilentScan = 0
+        var sinceLastVerifySec = 0
+        var nextVerifyDelaySec = randomVerifyIntervalSec()
 
         while (remaining > 0 && isRunning) {
+            // 0. 前台包名白名单守卫：离开学习通时暂停倒计时，切回后自动恢复
+            if (!isXuexitongInForeground()) {
+                if (!ensureXuexitongForeground()) return false
+                // 切回学习通后校验是否仍在播放页，并缩短下次校准延迟以同步最新进度
+                val resumeSnapshot = captureScreenSnapshot()
+                if (resumeSnapshot != null &&
+                    resumeSnapshot.packageName == SelectorConfig.TARGET_PACKAGE &&
+                    !resumeSnapshot.isLandscape &&
+                    (findTaskPointNodes(resumeSnapshot).isNotEmpty() || findNextSectionNode(resumeSnapshot) != null)
+                ) {
+                    return false
+                }
+                sinceSilentScan = 0
+                sinceLastVerifySec = (nextVerifyDelaySec - 3).coerceAtLeast(0)
+                continue
+            }
+
             onStatusUpdate("播放中 剩余${formatDuration(remaining)}")
             delay(1_000L)
             remaining--
-            sinceLoadFailScan++
-            sincePopupScan++
-            if (consecutiveLoadFailRetries > 0 || reenterVerifyPending) {
-                sinceRecoveryProgressCheck++
-            } else {
-                sinceRecoveryProgressCheck = 0
-            }
+            sinceSilentScan++
+            sinceLastVerifySec++
 
-            // 1. 每 5 秒静默扫描一次视频加载失败弹窗（支持独立窗口 AlertDialog）
-            if (sinceLoadFailScan >= loadFailScanEverySec && isRunning) {
-                sinceLoadFailScan = 0
+            // 1. 每 5 秒静默扫描加载失败弹窗与视频内弹题关键词（绝不点击屏幕）
+            if (sinceSilentScan >= silentScanEverySec && isRunning) {
+                sinceSilentScan = 0
+                if (!isXuexitongInForeground()) continue
+
                 when (val outcome = tryHandleVideoLoadFailDialog()) {
                     LoadFailOutcome.AbortPlaybackLoop -> return false
                     LoadFailOutcome.ReplayDetected -> return true
@@ -788,9 +976,9 @@ class AutomationEngine(
                         if (outcome.newWaitSec != null) {
                             remaining = outcome.newWaitSec
                         }
-                        sinceLoadFailScan = 0
-                        sincePopupScan = 0
-                        sinceRecoveryProgressCheck = 0
+                        sinceSilentScan = 0
+                        sinceLastVerifySec = 0
+                        nextVerifyDelaySec = randomVerifyIntervalSec()
                         if (remaining <= 0) {
                             return isRunning
                         }
@@ -798,44 +986,177 @@ class AutomationEngine(
                     }
                     LoadFailOutcome.NoDialog -> Unit
                 }
+
+                val silentSnapshot = captureScreenSnapshot()
+                if (silentSnapshot != null && silentSnapshot.packageName == SelectorConfig.TARGET_PACKAGE) {
+                    if (hasAnyKeyword(silentSnapshot, SelectorConfig.POPUP_QUIZ_KEYWORDS)) {
+                        handlePopupQuizDetected()
+                        return false
+                    }
+                    if (hasAnyKeyword(silentSnapshot, SelectorConfig.REPLAY_KEYWORDS)) {
+                        return true
+                    }
+                    // 若已退出全屏回到竖屏详情页，提前结束倒计时
+                    if (!silentSnapshot.isLandscape &&
+                        (findTaskPointNodes(silentSnapshot).isNotEmpty() || findNextSectionNode(silentSnapshot) != null)
+                    ) {
+                        return false
+                    }
+                }
             }
 
-            // 2. 重试或重进恢复后，若连续稳定播放一段时间无报错，抽检一次进度确认前进并清零重试计数
-            if ((consecutiveLoadFailRetries > 0 || reenterVerifyPending) &&
-                sinceRecoveryProgressCheck >= RECOVERY_PROGRESS_CHECK_SEC &&
-                remaining > 5 &&
+            // 2. 每 45~75 秒随机执行一次进度校验 + 动态校准倒计时 + 停滞自救
+            if (sinceLastVerifySec >= nextVerifyDelaySec &&
+                remaining > SelectorConfig.VIDEO_FINISH_REMAINING_THRESHOLD_SEC &&
                 isRunning
             ) {
-                sinceRecoveryProgressCheck = 0
-                val refreshedWait = verifyProgressAdvancedAfterRecovery()
-                if (refreshedWait != null) {
-                    remaining = refreshedWait
-                }
-            }
+                sinceLastVerifySec = 0
+                nextVerifyDelaySec = randomVerifyIntervalSec()
+                if (!isXuexitongInForeground()) continue
 
-            // 3. 每 25 秒静默扫描一次视频内弹窗题目与页面状态
-            if (sincePopupScan >= popupScanEverySec && remaining > 0 && isRunning) {
-                sincePopupScan = 0
-                val silentSnapshot = captureScreenSnapshot() ?: return false
-                if (silentSnapshot.packageName != SelectorConfig.TARGET_PACKAGE) {
-                    return false
-                }
-                if (hasAnyKeyword(silentSnapshot, SelectorConfig.POPUP_QUIZ_KEYWORDS)) {
-                    handlePopupQuizDetected()
-                    return false
-                }
-                if (hasAnyKeyword(silentSnapshot, SelectorConfig.REPLAY_KEYWORDS)) {
-                    return true
-                }
-                // 如果已经退出全屏回到竖屏详情页，提前结束倒计时
-                if (!silentSnapshot.isLandscape &&
-                    (findTaskPointNodes(silentSnapshot).isNotEmpty() || findNextSectionNode(silentSnapshot) != null)
-                ) {
-                    return false
+                val verifiedPair = readVideoProgressSafely()
+                if (verifiedPair != null) {
+                    val (currentSec, totalSec) = verifiedPair
+                    when (val stallOutcome = evaluateProgressAndRescueStall(currentSec, totalSec)) {
+                        StallCheckOutcome.AbortPlaybackLoop -> return false
+                        StallCheckOutcome.ReplayDetected,
+                        StallCheckOutcome.FinishedThresholdReached -> return true
+                        is StallCheckOutcome.ContinueWithWait -> {
+                            remaining = stallOutcome.newWaitSec
+                            Log.i(
+                                TAG,
+                                "Periodic verify synced: $currentSec/$totalSec -> remaining=${remaining}s (next check in ${nextVerifyDelaySec}s)"
+                            )
+                        }
+                    }
+                } else {
+                    // 未读出时间时顺手检查是否出现重播按钮或弹窗题
+                    val snap = captureScreenSnapshot()
+                    if (snap != null && snap.packageName == SelectorConfig.TARGET_PACKAGE) {
+                        if (hasAnyKeyword(snap, SelectorConfig.POPUP_QUIZ_KEYWORDS)) {
+                            handlePopupQuizDetected()
+                            return false
+                        }
+                        if (hasAnyKeyword(snap, SelectorConfig.REPLAY_KEYWORDS)) {
+                            return true
+                        }
+                    }
                 }
             }
         }
         return isRunning
+    }
+
+    /**
+     * 进度停滞评估与自救逻辑：
+     * - 进度正常前进（currentSec > lastVerifiedSec）：更新 lastVerifiedSec，重置 stallCount = 0
+     * - 进度停滞（currentSec <= lastVerifiedSec 且未达 95%）：stallCount++
+     *   - 第 1 次停滞：先查加载失败弹窗；若无弹窗则查找左下角播放按钮/含「播放」描述节点尝试恢复播放
+     *   - 连续 2 次停滞：保持 justFinishedVideo = false（不增 chapterPlayCounts），退回详情页等 5 秒重进
+     *   - 单章节停滞重进超过 3 次仍卡死：暂停状态机并震动提醒
+     */
+    private suspend fun evaluateProgressAndRescueStall(
+        currentSec: Int,
+        totalSec: Int
+    ): StallCheckOutcome {
+        val progress = VideoProgress(currentSec = currentSec, totalSec = totalSec)
+        val bufferSec = AppPrefs.getVideoExtraBufferSec(service)
+        val recalcWaitSec = progress.remainingSec + bufferSec
+
+        if (isProgressFinished(currentSec, totalSec)) {
+            onVideoProgressObserved(progress)
+            lastVerifiedSec = currentSec
+            stallCount = 0
+            return StallCheckOutcome.FinishedThresholdReached
+        }
+
+        if (lastVerifiedSec < 0 || currentSec > lastVerifiedSec) {
+            lastVerifiedSec = currentSec
+            stallCount = 0
+            onVideoProgressObserved(progress)
+            return StallCheckOutcome.ContinueWithWait(recalcWaitSec)
+        }
+
+        // 进度停滞：currentSec <= lastVerifiedSec 且未达 95%
+        stallCount++
+        Log.w(
+            TAG,
+            "Video progress stalled at $currentSec/$totalSec (lastVerifiedSec=$lastVerifiedSec, stallCount=$stallCount, reentryCount=$stallReentryCount)"
+        )
+
+        if (stallCount == 1) {
+            // 第 1 次停滞：优先排查加载失败弹窗
+            when (val failOutcome = tryHandleVideoLoadFailDialog()) {
+                LoadFailOutcome.AbortPlaybackLoop -> return StallCheckOutcome.AbortPlaybackLoop
+                LoadFailOutcome.ReplayDetected -> return StallCheckOutcome.ReplayDetected
+                is LoadFailOutcome.RetriedAndRecovered -> {
+                    return StallCheckOutcome.ContinueWithWait(failOutcome.newWaitSec ?: recalcWaitSec)
+                }
+                LoadFailOutcome.NoDialog -> Unit
+            }
+
+            // 无加载失败弹窗：尝试点击左下角播放/暂停区域或含「播放」描述的节点恢复播放
+            onStatusUpdate("检测到停滞，尝试恢复播放")
+            attemptResumePlaybackFromStall()
+            return StallCheckOutcome.ContinueWithWait(recalcWaitSec)
+        }
+
+        // 连续 2 次停滞：判定为网络静默死锁转圈 -> 保持 justFinishedVideo = false，不增加 chapterPlayCounts
+        justFinishedVideo = false
+        stallReentryCount++
+        if (stallReentryCount > SelectorConfig.VIDEO_MAX_STALL_REENTRIES) {
+            onAlertVibrate()
+            stop("视频多次停滞卡死，已暂停")
+            return StallCheckOutcome.AbortPlaybackLoop
+        }
+
+        pendingStallReenterWait = true
+        lastVerifiedSec = -1
+        stallCount = 0
+        exitVideoPlayer(
+            "连续停滞，退回重进 ($stallReentryCount/${SelectorConfig.VIDEO_MAX_STALL_REENTRIES})"
+        )
+        return StallCheckOutcome.AbortPlaybackLoop
+    }
+
+    /**
+     * 第 1 次停滞时尝试点击播放按钮恢复播放（优先匹配左下角或含「播放」描述节点，兜底轻点左下角播放区）。
+     */
+    private suspend fun attemptResumePlaybackFromStall() {
+        if (!isXuexitongInForeground()) return
+        val snapshot = captureScreenSnapshot()
+        if (snapshot != null && snapshot.packageName == SelectorConfig.TARGET_PACKAGE) {
+            val resumeBtn = findPausedResumeButton(snapshot) ?: findAnyPlayDescButton(snapshot)
+            if (resumeBtn != null && !resumeBtn.bounds.isEmpty) {
+                gesture.clickRect(resumeBtn.bounds)
+                delay(500L)
+                return
+            }
+        }
+        // 兜底点击横屏左下角播放/暂停按钮区域
+        gesture.clickRatio(
+            SelectorConfig.PLAYER_BOTTOM_LEFT_PLAY_X_RATIO,
+            SelectorConfig.PLAYER_BOTTOM_LEFT_PLAY_Y_RATIO
+        )
+        delay(500L)
+    }
+
+    private suspend fun finishVideoAndExit(statusMsg: String) {
+        consecutiveVideoReplays = 0
+        justFinishedVideo = true
+        resetChapterStallState()
+        resetSectionLoadFailState()
+        exitVideoPlayer(statusMsg)
+    }
+
+    private suspend fun delayWithForegroundPause(totalMs: Long) {
+        var remainingMs = totalMs
+        while (remainingMs > 0L && isRunning) {
+            if (!ensureXuexitongForeground()) return
+            val step = remainingMs.coerceAtMost(1_000L)
+            delay(step)
+            remainingMs -= step
+        }
     }
 
     // ==================== 视频加载失败多窗口检测与自动重试 ====================
@@ -887,14 +1208,17 @@ class AutomationEngine(
             return LoadFailOutcome.RetriedAndRecovered(newWaitSec = null)
         }
 
-        // 缓冲结束后轻点屏幕中央唤出控制栏，重新解析时间并检查左下角是否处于暂停态
-        gesture.clickRatio(
-            SelectorConfig.PLAYER_CENTER_X_RATIO,
-            SelectorConfig.PLAYER_CENTER_Y_RATIO
+        // 缓冲结束后安全唤出控制栏，重新解析时间并检查左下角是否处于暂停态
+        var recoveredPair = readVideoProgressSafely()
+        var controlSnapshot = captureScreenSnapshot() ?: return LoadFailOutcome.RetriedAndRecovered(
+            recoveredPair?.let { (cur, total) ->
+                val p = VideoProgress(cur, total)
+                onVideoProgressObserved(p)
+                lastVerifiedSec = cur
+                stallCount = 0
+                p.remainingSec + AppPrefs.getVideoExtraBufferSec(service)
+            }
         )
-        delay(750L)
-
-        var controlSnapshot = captureScreenSnapshot() ?: return LoadFailOutcome.RetriedAndRecovered(null)
         if (hasAnyKeyword(controlSnapshot, SelectorConfig.POPUP_QUIZ_KEYWORDS)) {
             handlePopupQuizDetected()
             return LoadFailOutcome.AbortPlaybackLoop
@@ -910,11 +1234,23 @@ class AutomationEngine(
             gesture.clickRect(pausedButton.bounds)
             delay(650L)
             controlSnapshot = captureScreenSnapshot() ?: controlSnapshot
+            val afterResume = extractVideoProgress(controlSnapshot)
+            if (afterResume != null && afterResume.totalSec > 0) {
+                recoveredPair = afterResume.currentSec to afterResume.totalSec
+            }
         }
 
-        val newProgress = extractVideoProgress(controlSnapshot)
-        if (newProgress != null && newProgress.totalSec > 0) {
+        val finalPair = recoveredPair ?: extractVideoProgress(controlSnapshot)
+            ?.takeIf { it.totalSec > 0 }
+            ?.let { it.currentSec to it.totalSec }
+
+        if (finalPair != null) {
+            val newProgress = VideoProgress(currentSec = finalPair.first, totalSec = finalPair.second)
             onVideoProgressObserved(newProgress)
+            if (lastVerifiedSec < 0 || newProgress.currentSec > lastVerifiedSec) {
+                lastVerifiedSec = newProgress.currentSec
+                stallCount = 0
+            }
             val newWaitSec = newProgress.remainingSec + AppPrefs.getVideoExtraBufferSec(service)
             Log.i(
                 TAG,
@@ -948,7 +1284,7 @@ class AutomationEngine(
         val bounds = Rect(match.retryBounds)
         var actionClicked = false
         try {
-            if (match.retryNode.isClickable) {
+            if (isXuexitongInForeground() && match.retryNode.isClickable) {
                 actionClicked = try {
                     match.retryNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                 } catch (e: Exception) {
@@ -960,6 +1296,8 @@ class AutomationEngine(
             recycleNodes(match.nodesToRecycle)
         }
 
+        if (!isXuexitongInForeground()) return
+
         if (!actionClicked) {
             gesture.clickRect(bounds)
             return
@@ -967,7 +1305,7 @@ class AutomationEngine(
 
         // 短暂确认 ACTION_CLICK 是否真实生效，若弹窗仍滞留则兜底执行带随机偏移的坐标点击
         delay(350L)
-        if (hasVideoLoadFailDialogOpen()) {
+        if (isXuexitongInForeground() && hasVideoLoadFailDialogOpen()) {
             Log.w(TAG, "ACTION_CLICK returned true but dialog still visible, falling back to HumanGesture")
             gesture.clickRect(bounds)
         }
@@ -1175,23 +1513,18 @@ class AutomationEngine(
     }
 
     /**
-     * 重试/重进恢复后抽检一次当前时间，确认视频进度正常前进则清零单节重试计数。
+     * 在整个播放页查找包含「播放」描述且不含「暂停」的可点击/播放恢复节点（停滞自救辅助）。
      */
-    private suspend fun verifyProgressAdvancedAfterRecovery(): Int? {
-        gesture.clickRatio(
-            SelectorConfig.PLAYER_CENTER_X_RATIO,
-            SelectorConfig.PLAYER_CENTER_Y_RATIO
-        )
-        delay(700L)
-        val snapshot = captureScreenSnapshot() ?: return null
-        if (hasAnyKeyword(snapshot, SelectorConfig.POPUP_QUIZ_KEYWORDS)) {
-            handlePopupQuizDetected()
-            return null
+    private fun findAnyPlayDescButton(snapshot: ScreenSnapshot): UiNode? {
+        return snapshot.nodes.firstOrNull { node ->
+            !node.bounds.isEmpty &&
+                !node.text.contains("暂停") &&
+                !node.contentDesc.contains("暂停") &&
+                (node.contentDesc.contains("播放", ignoreCase = true) ||
+                    node.text.equals("播放", ignoreCase = true) ||
+                    node.text.contains("继续播放", ignoreCase = true) ||
+                    node.text.contains("开始播放", ignoreCase = true))
         }
-        val progress = extractVideoProgress(snapshot) ?: return null
-        if (progress.totalSec <= 0) return null
-        onVideoProgressObserved(progress)
-        return progress.remainingSec + AppPrefs.getVideoExtraBufferSec(service)
     }
 
     private fun onVideoProgressObserved(progress: VideoProgress) {
@@ -1235,6 +1568,7 @@ class AutomationEngine(
 
     private suspend fun exitVideoPlayer(statusMsg: String) {
         onStatusUpdate(statusMsg)
+        if (!ensureXuexitongForeground()) return
         val snapshot = captureScreenSnapshot()
         val backNode = snapshot?.let { findPlayerBackNode(it) }
         if (backNode != null && !backNode.bounds.isEmpty) {
@@ -1307,6 +1641,7 @@ class AutomationEngine(
         if (unfinishedTarget != null && !unfinishedTarget.isEmpty) {
             catalogSameScreenCount = 0
             resetSectionLoadFailState()
+            resetChapterStallState()
             onStatusUpdate("目录页: 进入未完成章节")
             gesture.clickRect(unfinishedTarget)
             gesture.randomActionDelay()

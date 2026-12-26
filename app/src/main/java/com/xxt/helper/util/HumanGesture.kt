@@ -8,8 +8,12 @@ import android.graphics.Rect
 import android.util.Log
 import android.view.WindowManager
 import com.xxt.helper.config.SelectorConfig
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import kotlin.random.Random
 
@@ -18,14 +22,21 @@ import kotlin.random.Random
  * - 点击坐标附加 ±10px 随机偏移
  * - 按压时长在 60~140ms 随机波动
  * - 动作间隔在 2000~5000ms 随机波动
+ * - 执行前校验前台包名白名单，并临时将悬浮窗设为 FLAG_NOT_TOUCHABLE 防止误触
  */
-class HumanGesture(private val service: AccessibilityService) {
+class HumanGesture(
+    private val service: AccessibilityService,
+    private val isTargetForeground: () -> Boolean = { true },
+    private val onSetOverlayPassThrough: suspend (Boolean) -> Unit = {}
+) {
 
     companion object {
         private const val TAG = "HumanGesture"
+        private const val OVERLAY_PASS_THROUGH_SETTLE_MS = 35L
     }
 
     private val windowManager = service.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private val gestureMutex = Mutex()
 
     private fun screenBounds(): Pair<Int, Int> {
         val bounds = windowManager.maximumWindowMetrics.bounds
@@ -152,6 +163,35 @@ class HumanGesture(private val service: AccessibilityService) {
     }
 
     private suspend fun dispatch(gesture: GestureDescription): Boolean {
+        if (!isTargetForeground()) {
+            Log.w(TAG, "Gesture blocked: target app is not in foreground")
+            return false
+        }
+
+        return gestureMutex.withLock {
+            if (!isTargetForeground()) {
+                Log.w(TAG, "Gesture blocked inside lock: target app left foreground")
+                return@withLock false
+            }
+
+            onSetOverlayPassThrough(true)
+            try {
+                delay(OVERLAY_PASS_THROUGH_SETTLE_MS)
+                if (!isTargetForeground()) {
+                    Log.w(TAG, "Gesture aborted after settle: target app left foreground")
+                    return@withLock false
+                }
+                dispatchRaw(gesture)
+            } finally {
+                withContext(NonCancellable) {
+                    delay(SelectorConfig.OVERLAY_TOUCH_RESTORE_DELAY_MS)
+                    onSetOverlayPassThrough(false)
+                }
+            }
+        }
+    }
+
+    private suspend fun dispatchRaw(gesture: GestureDescription): Boolean {
         return suspendCancellableCoroutine { continuation ->
             try {
                 val callback = object : AccessibilityService.GestureResultCallback() {

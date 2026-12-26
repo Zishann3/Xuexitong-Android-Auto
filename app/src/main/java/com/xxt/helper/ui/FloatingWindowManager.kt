@@ -17,6 +17,8 @@ import android.view.WindowManager
 import com.xxt.helper.R
 import com.xxt.helper.config.AppPrefs
 import com.xxt.helper.databinding.LayoutFloatingWindowBinding
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
 /**
@@ -47,6 +49,34 @@ class FloatingWindowManager(
     private var latestStatusText: String = service.getString(R.string.float_status_idle)
     private var isRunning: Boolean = false
     private var isDumping: Boolean = false
+    private var isTouchPassThrough: Boolean = false
+
+    /**
+     * 临时切换悬浮窗是否透传触摸事件（FLAG_NOT_TOUCHABLE）：
+     * 在执行无障碍模拟手势前开启透传，手势结束后恢复，彻底防止横屏点击落到悬浮窗或误触暂停按钮。
+     */
+    suspend fun setTouchPassThrough(passThrough: Boolean) {
+        withContext(Dispatchers.Main.immediate) {
+            isTouchPassThrough = passThrough
+            val root = binding?.root ?: return@withContext
+            val params = layoutParams ?: return@withContext
+            if (!isAttached) return@withContext
+
+            val newFlags = if (passThrough) {
+                params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            } else {
+                params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+            }
+            if (params.flags != newFlags) {
+                params.flags = newFlags
+                try {
+                    windowManager.updateViewLayout(root, params)
+                } catch (e: Exception) {
+                    Log.w(TAG, "updateViewLayout for FLAG_NOT_TOUCHABLE=$passThrough failed", e)
+                }
+            }
+        }
+    }
 
     fun show() {
         runOnMain {
@@ -139,9 +169,12 @@ class FloatingWindowManager(
         val defaultX = (displayBounds.width() * 0.04f).toInt()
         val defaultY = (displayBounds.height() * 0.14f).toInt()
 
-        val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+        var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+        if (isTouchPassThrough) {
+            flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
 
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,

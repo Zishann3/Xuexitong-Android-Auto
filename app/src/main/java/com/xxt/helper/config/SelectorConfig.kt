@@ -36,6 +36,28 @@ object SelectorConfig {
         "下一章"
     )
 
+    /** 点击下一节后弹出的「未完成任务点」确认框提示特征词 */
+    val UNFINISHED_TASK_DIALOG_KEYWORDS = listOf(
+        "还有任务点未完成",
+        "是否去完成",
+        "任务点未完成"
+    )
+
+    /** 「未完成任务点」确认框放行按钮文本（严禁匹配右侧「继续学习」） */
+    val UNFINISHED_TASK_ALLOW_BUTTON_KEYWORDS = listOf(
+        "下一章节"
+    )
+
+    /** 点击「下一节」后等待未完成提示框弹出的检测延迟（毫秒） */
+    const val NEXT_CLICK_DIALOG_CHECK_DELAY_MS = 1_200L
+
+    /** 点击「下一章节」放行后等待弹窗关闭与跳转的延迟（毫秒） */
+    const val UNFINISHED_DIALOG_CLOSE_WAIT_MS = 1_500L
+
+    /** 放行或点击下一节后重新提取章节标题前的等待范围（毫秒） */
+    const val NEXT_CHAPTER_VERIFY_MIN_MS = 2_000L
+    const val NEXT_CHAPTER_VERIFY_MAX_MS = 3_000L
+
     /** 详情页视频播放按钮/封面优先匹配的 viewId（第二阶段补充） */
     val VIDEO_PLAY_VIEW_IDS = listOf<String>(
         // 示例占位：如 "com.chaoxing.mobile:id/iv_play"

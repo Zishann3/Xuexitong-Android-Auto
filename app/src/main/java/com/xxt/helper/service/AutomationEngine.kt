@@ -85,6 +85,13 @@ class AutomationEngine(
         val nodesToRecycle: List<AccessibilityNodeInfo>
     )
 
+    private data class UnfinishedTaskDialogMatch(
+        val matchedHint: String,
+        val allowNode: AccessibilityNodeInfo,
+        val allowBounds: Rect,
+        val nodesToRecycle: List<AccessibilityNodeInfo>
+    )
+
     private sealed class LoadFailOutcome {
         object NoDialog : LoadFailOutcome()
         data class RetriedAndRecovered(val newWaitSec: Int?) : LoadFailOutcome()
@@ -104,7 +111,6 @@ class AutomationEngine(
         private const val MAX_TREE_DEPTH = 55
         private const val MAX_PLAYS_PER_CHAPTER = 1
         private const val REPORT_WAIT_AFTER_FINISH_MS = 3_000L
-        private const val NEXT_CHAPTER_VERIFY_DELAY_MS = 3_000L
         private const val UNKNOWN_CHAPTER_TITLE = ""
         private val CHAPTER_TITLE_REGEX = Regex("""^\d+(\.\d+)+\s+.+""")
         private val FALLBACK_TITLE_IGNORE_TEXTS = setOf(
@@ -163,6 +169,11 @@ class AutomationEngine(
                 while (isActive) {
                     if (!ensureXuexitongForeground()) {
                         break
+                    }
+
+                    // 全局最高优先级：拦截「还有任务点未完成」确认弹窗，防止半透明黑幕遮罩干扰页面识别与 ColorDetector 取色
+                    if (handleUnfinishedTaskDialog()) {
+                        continue
                     }
 
                     val snapshot = captureScreenSnapshot()
@@ -295,6 +306,11 @@ class AutomationEngine(
 
     private suspend fun handleDetailPage(snapshot: ScreenSnapshot) {
         if (!ensureXuexitongForeground()) return
+
+        // 进入详情页逻辑与任何 ColorDetector 取色前再次拦截未完成提示弹窗，避免黑幕压暗误判
+        if (handleUnfinishedTaskDialog()) {
+            return
+        }
 
         if (pendingDetailReenterWait) {
             pendingDetailReenterWait = false
@@ -481,13 +497,38 @@ class AutomationEngine(
 
     /**
      * 点击「下一节」并校验章节标题是否成功切换：
-     * - 点击后等待 3 秒重新提取标题；若与 oldTitle 相同则重试点击一次「下一节」
+     * - 点击「下一节」后先等待 1200ms 主动拦截「未完成任务点」确认弹窗（点「下一章节」）
+     * - 再等待 2000~3000ms 重新提取标题与 oldTitle 对比；若未变化则重试点击一次「下一节」
      * - 若连续 2 次标题仍未变化，执行返回键退回 IN_CATALOG 目录页重新定位未完成章节
      */
     private suspend fun clickNextChapterAndVerify(oldTitle: String) {
         val maxAttempts = 2
         for (attempt in 1..maxAttempts) {
-            if (!isRunning) return
+            if (!isRunning || !ensureXuexitongForeground()) return
+
+            // 若此时弹窗已存在，直接放行
+            if (handleUnfinishedTaskDialog()) {
+                val postDialogWaitMs = Random.nextLong(
+                    SelectorConfig.NEXT_CHAPTER_VERIFY_MIN_MS,
+                    SelectorConfig.NEXT_CHAPTER_VERIFY_MAX_MS + 1L
+                )
+                delay(postDialogWaitMs)
+                if (!isRunning) return
+                val afterDialogSnap = captureScreenSnapshot()
+                if (afterDialogSnap != null && afterDialogSnap.packageName == SelectorConfig.TARGET_PACKAGE) {
+                    if (detectPageState(afterDialogSnap) != PageState.IN_DETAIL) {
+                        consecutiveBackToCatalogCount = 0
+                        return
+                    }
+                    val dialogNewTitle = extractChapterTitle(afterDialogSnap)
+                    if (dialogNewTitle.isNotEmpty() && dialogNewTitle != oldTitle) {
+                        detailNoTaskRetryCount = 0
+                        consecutiveBackToCatalogCount = 0
+                        resetChapterStallState()
+                        return
+                    }
+                }
+            }
 
             val currentSnapshot = captureScreenSnapshot()
             if (currentSnapshot == null || currentSnapshot.packageName != SelectorConfig.TARGET_PACKAGE) {
@@ -502,8 +543,24 @@ class AutomationEngine(
                 onStatusUpdate("未找到下一节按钮 ($attempt/$maxAttempts)")
             }
 
-            delay(NEXT_CHAPTER_VERIFY_DELAY_MS)
-            if (!isRunning) return
+            // 1. 点击「下一节」后先等待 1200ms，主动检测并放行「还有任务点未完成」确认框
+            delay(SelectorConfig.NEXT_CLICK_DIALOG_CHECK_DELAY_MS)
+            if (!isRunning || !ensureXuexitongForeground()) return
+            handleUnfinishedTaskDialog()
+
+            // 2. 再等待 2000~3000ms 等待页面跳转渲染后重新提取标题校验
+            val verifyWaitMs = Random.nextLong(
+                SelectorConfig.NEXT_CHAPTER_VERIFY_MIN_MS,
+                SelectorConfig.NEXT_CHAPTER_VERIFY_MAX_MS + 1L
+            )
+            delay(verifyWaitMs)
+            if (!isRunning || !ensureXuexitongForeground()) return
+
+            // 防止慢网速下弹窗晚到，校验前顺手再检查一次
+            if (handleUnfinishedTaskDialog()) {
+                delay(1_000L)
+                if (!isRunning) return
+            }
 
             val afterSnapshot = captureScreenSnapshot() ?: return
             if (afterSnapshot.packageName != SelectorConfig.TARGET_PACKAGE) {
@@ -1157,6 +1214,212 @@ class AutomationEngine(
             delay(step)
             remainingMs -= step
         }
+    }
+
+    // ==================== 未完成任务点确认弹窗多窗口拦截 ====================
+
+    /**
+     * 拦截「当前章节还有任务点未完成，是否去完成？」原生弹窗并自动点击左侧「下一章节」放行：
+     * - 复用多窗口遍历（service.windows + rootInActiveWindow），防止 Dialog 位于独立窗口层级漏检
+     * - 严禁点击右侧「继续学习」
+     * - 优先对「下一章节」执行 ACTION_CLICK；不可点击或点击无效时回退至 bounds 中心点 HumanGesture 模拟点击
+     * - 点击后延迟 1500ms 等待弹窗关闭与页面跳转，返回 true
+     */
+    private suspend fun handleUnfinishedTaskDialog(): Boolean {
+        if (!isXuexitongInForeground()) return false
+        val match = findUnfinishedTaskDialog() ?: return false
+
+        onStatusUpdate("检测到未完成提示，自动点击下一章节")
+        Log.i(TAG, "Detected unfinished-task dialog (${match.matchedHint}), clicking allow button")
+
+        val bounds = Rect(match.allowBounds)
+        var actionClicked = false
+        try {
+            if (isXuexitongInForeground() && match.allowNode.isClickable) {
+                actionClicked = try {
+                    match.allowNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                } catch (e: Exception) {
+                    Log.w(TAG, "performAction(ACTION_CLICK) on unfinished-task allow button failed", e)
+                    false
+                }
+            }
+        } finally {
+            recycleNodes(match.nodesToRecycle)
+        }
+
+        if (!isXuexitongInForeground()) return false
+
+        if (!actionClicked) {
+            gesture.clickRect(bounds)
+        } else {
+            // 短暂确认 ACTION_CLICK 是否生效，若确认框仍存在则回退坐标模拟点击
+            delay(350L)
+            if (isXuexitongInForeground() && hasUnfinishedTaskDialogOpen()) {
+                Log.w(TAG, "ACTION_CLICK did not dismiss unfinished-task dialog, falling back to HumanGesture")
+                gesture.clickRect(bounds)
+            }
+        }
+
+        delay(SelectorConfig.UNFINISHED_DIALOG_CLOSE_WAIT_MS)
+        return true
+    }
+
+    private fun hasUnfinishedTaskDialogOpen(): Boolean {
+        val check = findUnfinishedTaskDialog() ?: return false
+        recycleNodes(check.nodesToRecycle)
+        return true
+    }
+
+    private fun findUnfinishedTaskDialog(): UnfinishedTaskDialogMatch? {
+        val selfPkg = service.packageName
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+        val seenWindowIds = mutableSetOf<Int>()
+
+        val activeRoot = service.rootInActiveWindow
+        if (activeRoot != null) {
+            val pkg = activeRoot.packageName?.toString().orEmpty()
+            if (pkg != selfPkg && pkg != "com.android.systemui") {
+                seenWindowIds.add(activeRoot.windowId)
+                roots.add(activeRoot)
+            } else {
+                safeRecycle(activeRoot)
+            }
+        }
+
+        val allWindows = try {
+            service.windows
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to read service.windows for unfinished-task dialog scan", e)
+            emptyList()
+        }
+
+        for (window in allWindows) {
+            if (window.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY ||
+                window.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD
+            ) {
+                continue
+            }
+            val root = window.root ?: continue
+            val pkg = root.packageName?.toString().orEmpty()
+            if (pkg == selfPkg || pkg == "com.android.systemui") {
+                safeRecycle(root)
+                continue
+            }
+            if (seenWindowIds.add(root.windowId)) {
+                roots.add(root)
+            } else {
+                safeRecycle(root)
+            }
+        }
+
+        if (roots.isEmpty()) return null
+
+        val allOwnedNodes = mutableListOf<AccessibilityNodeInfo>()
+        var globalHint: String? = null
+        var globalBestAllow: Pair<Int, AccessibilityNodeInfo>? = null
+
+        for (rootIndex in roots.indices) {
+            val root = roots[rootIndex]
+            val windowNodes = mutableListOf<AccessibilityNodeInfo>()
+            collectLiveNodesRecursive(root, 0, windowNodes)
+            allOwnedNodes.addAll(windowNodes)
+
+            var windowHint: String? = null
+            var windowBestAllow: Pair<Int, AccessibilityNodeInfo>? = null
+
+            for (node in windowNodes) {
+                val text = node.text?.toString()?.trim().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                if (text.isEmpty() && desc.isEmpty()) continue
+
+                val matchedHintKw = SelectorConfig.UNFINISHED_TASK_DIALOG_KEYWORDS.firstOrNull { kw ->
+                    text.contains(kw, ignoreCase = true) || desc.contains(kw, ignoreCase = true)
+                }
+                if (matchedHintKw != null) {
+                    if (windowHint == null) windowHint = matchedHintKw
+                    if (globalHint == null) globalHint = matchedHintKw
+                    continue
+                }
+
+                // 严禁点击右侧「继续学习」
+                if (text.contains("继续学习") || desc.contains("继续学习")) {
+                    continue
+                }
+
+                val score = scoreUnfinishedAllowButtonNode(node, text, desc)
+                if (score > 0) {
+                    if (windowBestAllow == null || score > windowBestAllow.first) {
+                        windowBestAllow = score to node
+                    }
+                    if (globalBestAllow == null || score > globalBestAllow.first) {
+                        globalBestAllow = score to node
+                    }
+                }
+            }
+
+            // 优先匹配同一窗口（如独立 Dialog 窗口）内同时命中提示词与「下一章节」按钮
+            if (windowHint != null && windowBestAllow != null) {
+                val bounds = Rect()
+                windowBestAllow.second.getBoundsInScreen(bounds)
+                if (!bounds.isEmpty) {
+                    for (j in (rootIndex + 1) until roots.size) {
+                        safeRecycle(roots[j])
+                    }
+                    return UnfinishedTaskDialogMatch(
+                        matchedHint = windowHint,
+                        allowNode = windowBestAllow.second,
+                        allowBounds = bounds,
+                        nodesToRecycle = allOwnedNodes
+                    )
+                }
+            }
+        }
+
+        if (globalHint != null && globalBestAllow != null) {
+            val bounds = Rect()
+            globalBestAllow.second.getBoundsInScreen(bounds)
+            if (!bounds.isEmpty) {
+                return UnfinishedTaskDialogMatch(
+                    matchedHint = globalHint,
+                    allowNode = globalBestAllow.second,
+                    allowBounds = bounds,
+                    nodesToRecycle = allOwnedNodes
+                )
+            }
+        }
+
+        recycleNodes(allOwnedNodes)
+        return null
+    }
+
+    private fun scoreUnfinishedAllowButtonNode(
+        node: AccessibilityNodeInfo,
+        text: String,
+        desc: String
+    ): Int {
+        val matchedKw = SelectorConfig.UNFINISHED_TASK_ALLOW_BUTTON_KEYWORDS.firstOrNull { kw ->
+            text.equals(kw, ignoreCase = true) ||
+                desc.equals(kw, ignoreCase = true) ||
+                (text.length <= kw.length + 2 && text.contains(kw, ignoreCase = true)) ||
+                (desc.length <= kw.length + 2 && desc.contains(kw, ignoreCase = true))
+        } ?: return 0
+
+        val bounds = Rect()
+        node.getBoundsInScreen(bounds)
+        if (bounds.isEmpty) return 0
+
+        var score = 10
+        if (text.equals(matchedKw, ignoreCase = true) || desc.equals(matchedKw, ignoreCase = true)) {
+            score += 40
+        }
+        if (node.isClickable) {
+            score += 25
+        }
+        val cls = node.className?.toString().orEmpty()
+        if (cls.contains("Button", ignoreCase = true)) {
+            score += 15
+        }
+        return score
     }
 
     // ==================== 视频加载失败多窗口检测与自动重试 ====================

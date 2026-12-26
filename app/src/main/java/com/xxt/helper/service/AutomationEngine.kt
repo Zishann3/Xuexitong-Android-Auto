@@ -93,6 +93,15 @@ class AutomationEngine(
         private const val TAG = "AutomationEngine"
         private const val MAX_TREE_DEPTH = 55
         private const val RECOVERY_PROGRESS_CHECK_SEC = 15
+        private const val MAX_PLAYS_PER_CHAPTER = 1
+        private const val REPORT_WAIT_AFTER_FINISH_MS = 3_000L
+        private const val NEXT_CHAPTER_VERIFY_DELAY_MS = 3_000L
+        private const val UNKNOWN_CHAPTER_TITLE = ""
+        private val CHAPTER_TITLE_REGEX = Regex("""^\d+(\.\d+)+\s+.+""")
+        private val FALLBACK_TITLE_IGNORE_TEXTS = setOf(
+            "任务点", "下一节", "上一节", "下一章", "上一章",
+            "返回", "目录", "章节", "讨论", "笔记", "更多"
+        )
     }
 
     private var loopJob: Job? = null
@@ -100,6 +109,11 @@ class AutomationEngine(
     private var lastCatalogSignature = ""
     private var catalogSameScreenCount = 0
     private var consecutiveVideoReplays = 0
+
+    // 播放完成状态记忆与单节防重入计数（修复学习通 WebView 缓存不刷新导致的重复观看）
+    private var justFinishedVideo: Boolean = false
+    private val chapterPlayCounts = mutableMapOf<String, Int>()
+    private var consecutiveBackToCatalogCount = 0
 
     // 单节视频加载失败重试防死循环状态
     private var consecutiveLoadFailRetries = 0
@@ -125,6 +139,9 @@ class AutomationEngine(
         lastCatalogSignature = ""
         catalogSameScreenCount = 0
         consecutiveVideoReplays = 0
+        justFinishedVideo = false
+        chapterPlayCounts.clear()
+        consecutiveBackToCatalogCount = 0
         resetSectionLoadFailState()
 
         onRunningChanged(true)
@@ -158,6 +175,7 @@ class AutomationEngine(
                 // 正常停止
             } catch (e: Exception) {
                 Log.e(TAG, "Automation loop unexpected error", e)
+                justFinishedVideo = false
                 onStatusUpdate("运行异常，已暂停")
                 onRunningChanged(false)
             }
@@ -165,6 +183,7 @@ class AutomationEngine(
     }
 
     fun stop(statusText: String = "待机") {
+        justFinishedVideo = false
         loopJob?.cancel()
         loopJob = null
         onRunningChanged(false)
@@ -217,11 +236,40 @@ class AutomationEngine(
     private suspend fun handleDetailPage(snapshot: ScreenSnapshot) {
         if (pendingDetailReenterWait) {
             pendingDetailReenterWait = false
+            justFinishedVideo = false
             onStatusUpdate("重试失败已退回，等待5秒重进...")
             delay(SelectorConfig.VIDEO_REENTER_WAIT_MS)
             return
         }
 
+        val currentChapterTitle = extractChapterTitle(snapshot)
+
+        // 优先级 1：刚从 PLAYING_VIDEO 正常播完退回详情页，跳过可能未刷新的旧橙色圆点缓存
+        if (justFinishedVideo) {
+            justFinishedVideo = false
+            if (currentChapterTitle.isNotEmpty()) {
+                val updatedCount = chapterPlayCounts.getOrDefault(currentChapterTitle, 0) + 1
+                chapterPlayCounts[currentChapterTitle] = updatedCount
+                Log.i(TAG, "Chapter finished: \"$currentChapterTitle\" (playCount=$updatedCount)")
+            }
+            onStatusUpdate("播完等待上报，准备下一节")
+            delay(REPORT_WAIT_AFTER_FINISH_MS)
+            if (!isRunning) return
+            clickNextChapterAndVerify(currentChapterTitle)
+            return
+        }
+
+        // 优先级 2：单章节已达到本次运行最大完整播放次数上限，直接跳过防原地死循环
+        if (currentChapterTitle.isNotEmpty() &&
+            chapterPlayCounts.getOrDefault(currentChapterTitle, 0) >= MAX_PLAYS_PER_CHAPTER
+        ) {
+            onStatusUpdate("本节已播完，跳过重复检测")
+            Log.i(TAG, "Skipping already played chapter: \"$currentChapterTitle\"")
+            clickNextChapterAndVerify(currentChapterTitle)
+            return
+        }
+
+        // 优先级 3：常规分发（任务点橙/绿颜色判断 + 测验页跳过）
         val debugMode = AppPrefs.isDebugMode(service)
         val taskNodes = findTaskPointNodes(snapshot)
         val hasQuiz = hasAnyKeyword(snapshot, SelectorConfig.QUIZ_KEYWORDS)
@@ -253,6 +301,7 @@ class AutomationEngine(
             }
             if (firstOrange != null) {
                 consecutiveVideoReplays = 0
+                consecutiveBackToCatalogCount = 0
                 onStatusUpdate(
                     if (debugMode) "详情页[橙色]: 点击播放" else "未完成视频，点击播放"
                 )
@@ -268,19 +317,14 @@ class AutomationEngine(
                 onStatusUpdate(
                     if (debugMode) "详情页[绿色]: 点击下一节" else "任务点已完成，下一节"
                 )
-                val clicked = clickNextSection(snapshot)
-                if (!clicked) {
-                    onStatusUpdate("未找到下一节按钮")
-                }
-                gesture.randomActionDelay()
+                clickNextChapterAndVerify(currentChapterTitle)
                 return
             }
 
             // 颜色未识别时，若页面包含测验关键词则跳过；否则等待并提示抓包校准
             if (hasQuiz) {
                 onStatusUpdate("跳过测验页")
-                clickNextSection(snapshot)
-                gesture.randomActionDelay()
+                clickNextChapterAndVerify(currentChapterTitle)
                 return
             }
 
@@ -293,11 +337,7 @@ class AutomationEngine(
         if (hasQuiz) {
             detailNoTaskRetryCount = 0
             onStatusUpdate("跳过测验页")
-            val clicked = clickNextSection(snapshot)
-            if (!clicked) {
-                onStatusUpdate("测验页未找到下一节")
-            }
-            gesture.randomActionDelay()
+            clickNextChapterAndVerify(currentChapterTitle)
             return
         }
 
@@ -310,14 +350,140 @@ class AutomationEngine(
             } else {
                 detailNoTaskRetryCount = 0
                 onStatusUpdate("无视频任务，切下一节")
-                clickNextSection(snapshot)
-                gesture.randomActionDelay()
+                clickNextChapterAndVerify(currentChapterTitle)
             }
             return
         }
 
         onStatusUpdate("详情页等待中...")
         delay(2_200L)
+    }
+
+    /**
+     * 提取章节详情页的章节标题作为防重入标识：
+     * - 优先匹配形如 `^\d+(\.\d+)+\s+.+` 的标准章节标题（如 `3.7 校园暴力行为的防范与自我修养`）
+     * - 若未匹配到，则回退拼接页面前两个主要文本节点作为临时标识
+     */
+    private fun extractChapterTitle(snapshot: ScreenSnapshot): String {
+        val orderedNodes = snapshot.nodes
+            .filter { !it.bounds.isEmpty && it.label.isNotEmpty() }
+            .sortedWith(compareBy<UiNode> { it.bounds.top }.thenBy { it.bounds.left })
+
+        // 1. 优先匹配标准多级编号章节标题
+        for (node in orderedNodes) {
+            val textCandidate = node.text.trim()
+            if (textCandidate.isNotEmpty() && CHAPTER_TITLE_REGEX.matches(textCandidate)) {
+                return textCandidate
+            }
+            val descCandidate = node.contentDesc.trim()
+            if (descCandidate.isNotEmpty() && CHAPTER_TITLE_REGEX.matches(descCandidate)) {
+                return descCandidate
+            }
+        }
+
+        // 2. 回退：拼接页面前两个主要文本节点（优先跳过通用导航/操作词，避免不同章节冲突）
+        val primaryTexts = orderedNodes
+            .map { it.label.trim() }
+            .filter { text ->
+                text.length >= 2 &&
+                    text !in FALLBACK_TITLE_IGNORE_TEXTS &&
+                    !SelectorConfig.NEXT_SECTION_KEYWORDS.any { it.equals(text, ignoreCase = true) }
+            }
+            .distinct()
+            .take(2)
+
+        if (primaryTexts.isNotEmpty()) {
+            return primaryTexts.joinToString(" | ")
+        }
+
+        val rawFallback = orderedNodes
+            .map { it.label.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(2)
+
+        return if (rawFallback.isNotEmpty()) {
+            rawFallback.joinToString(" | ")
+        } else {
+            UNKNOWN_CHAPTER_TITLE
+        }
+    }
+
+    /**
+     * 点击「下一节」并校验章节标题是否成功切换：
+     * - 点击后等待 3 秒重新提取标题；若与 oldTitle 相同则重试点击一次「下一节」
+     * - 若连续 2 次标题仍未变化，执行返回键退回 IN_CATALOG 目录页重新定位未完成章节
+     */
+    private suspend fun clickNextChapterAndVerify(oldTitle: String) {
+        val maxAttempts = 2
+        for (attempt in 1..maxAttempts) {
+            if (!isRunning) return
+
+            val currentSnapshot = captureScreenSnapshot()
+            if (currentSnapshot == null || currentSnapshot.packageName != SelectorConfig.TARGET_PACKAGE) {
+                return
+            }
+            if (detectPageState(currentSnapshot) != PageState.IN_DETAIL) {
+                return
+            }
+
+            val clicked = clickNextSection(currentSnapshot)
+            if (!clicked) {
+                onStatusUpdate("未找到下一节按钮 ($attempt/$maxAttempts)")
+            }
+
+            delay(NEXT_CHAPTER_VERIFY_DELAY_MS)
+            if (!isRunning) return
+
+            val afterSnapshot = captureScreenSnapshot() ?: return
+            if (afterSnapshot.packageName != SelectorConfig.TARGET_PACKAGE) {
+                return
+            }
+            if (detectPageState(afterSnapshot) != PageState.IN_DETAIL) {
+                consecutiveBackToCatalogCount = 0
+                return
+            }
+
+            val newTitle = extractChapterTitle(afterSnapshot)
+            Log.d(
+                TAG,
+                "Next chapter verify ($attempt/$maxAttempts): old=\"$oldTitle\" -> new=\"$newTitle\""
+            )
+
+            if (newTitle.isNotEmpty() && newTitle != oldTitle) {
+                detailNoTaskRetryCount = 0
+                consecutiveBackToCatalogCount = 0
+                return
+            }
+
+            if (attempt < maxAttempts) {
+                onStatusUpdate("章节未切换，重试下一节...")
+            }
+        }
+
+        // 连续 2 次标题仍未变化：可能已到课程末尾或按钮无响应，退回目录页重新定位
+        consecutiveBackToCatalogCount++
+        if (consecutiveBackToCatalogCount >= 3) {
+            onAlertVibrate()
+            stop("无法切换下一节，疑似课程末尾")
+            return
+        }
+
+        onStatusUpdate("标题未变化，返回目录页定位")
+        Log.w(
+            TAG,
+            "Chapter title stayed \"$oldTitle\" after $maxAttempts clicks, backing out to catalog"
+        )
+        resetSectionLoadFailState()
+        val backOk = service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+        if (!backOk) {
+            val snapshot = captureScreenSnapshot()
+            val backNode = snapshot?.let { findPlayerBackNode(it) }
+            if (backNode != null && !backNode.bounds.isEmpty) {
+                gesture.clickRect(backNode.bounds)
+            }
+        }
+        gesture.randomActionDelay()
     }
 
     private suspend fun clickVideoPlayTarget(snapshot: ScreenSnapshot, taskNode: UiNode) {
@@ -447,6 +613,7 @@ class AutomationEngine(
         }
 
         if (replayDetected) {
+            justFinishedVideo = true
             resetSectionLoadFailState()
             exitVideoPlayer("检测到重播，返回详情页")
             return
@@ -457,6 +624,7 @@ class AutomationEngine(
             recoveredWaitSec != null -> recoveredWaitSec
             progress != null && progress.totalSec > 0 -> {
                 if (progress.remainingSec <= 1) {
+                    justFinishedVideo = true
                     resetSectionLoadFailState()
                     exitVideoPlayer("播放完毕，返回详情页")
                     return
@@ -487,6 +655,7 @@ class AutomationEngine(
                 when (val outcome = tryHandleVideoLoadFailDialog()) {
                     LoadFailOutcome.AbortPlaybackLoop -> return
                     LoadFailOutcome.ReplayDetected -> {
+                        justFinishedVideo = true
                         resetSectionLoadFailState()
                         exitVideoPlayer("检测到重播，返回详情页")
                         return
@@ -506,6 +675,7 @@ class AutomationEngine(
         if (hasAnyKeyword(checkSnapshot, SelectorConfig.POPUP_QUIZ_KEYWORDS)) {
             handlePopupQuizDetected()
         } else if (hasAnyKeyword(checkSnapshot, SelectorConfig.REPLAY_KEYWORDS)) {
+            justFinishedVideo = true
             resetSectionLoadFailState()
             exitVideoPlayer("检测到重播，返回详情页")
         }
@@ -525,6 +695,7 @@ class AutomationEngine(
             LoadFailOutcome.AbortPlaybackLoop -> return
             LoadFailOutcome.ReplayDetected -> {
                 consecutiveVideoReplays = 0
+                justFinishedVideo = true
                 resetSectionLoadFailState()
                 exitVideoPlayer("播放完毕，返回详情页")
                 return
@@ -570,6 +741,7 @@ class AutomationEngine(
         }
 
         consecutiveVideoReplays = 0
+        justFinishedVideo = true
         resetSectionLoadFailState()
         exitVideoPlayer("播放完毕，返回详情页")
     }
@@ -755,6 +927,7 @@ class AutomationEngine(
     }
 
     private suspend fun handleLoadFailExhausted(): LoadFailOutcome {
+        justFinishedVideo = false
         if (!hasReenteredAfterLoadFail) {
             hasReenteredAfterLoadFail = true
             reenterVerifyPending = true
@@ -1084,9 +1257,10 @@ class AutomationEngine(
         onStatusUpdate("目录页: 扫描未完成章节...")
 
         val unfinishedTarget: Rect? = colorDetector.withScreenshot { bitmap ->
-            // 策略 1：扫描数字角标或配置的任务角标 ID，验证是否为橙色圆点
+            // 策略 1：扫描数字角标或配置的任务角标 ID，验证是否为橙色圆点（跳过本次运行已播完的缓存章节）
             val badgeCandidates = findCatalogBadgeNodes(snapshot)
             for (badge in badgeCandidates) {
+                if (isCatalogRowAlreadyPlayed(snapshot, badge.bounds)) continue
                 val padded = Rect(
                     (badge.bounds.left - 4).coerceAtLeast(0),
                     (badge.bounds.top - 4).coerceAtLeast(0),
@@ -1099,9 +1273,10 @@ class AutomationEngine(
                 }
             }
 
-            // 策略 2：扫描可见章节行的左右侧角标区域，寻找橙色未完成圆点
+            // 策略 2：扫描可见章节行的左右侧角标区域，寻找橙色未完成圆点（跳过本次运行已播完的缓存章节）
             val rowCandidates = findCatalogRowNodes(snapshot)
             for (row in rowCandidates) {
+                if (isCatalogRowAlreadyPlayed(snapshot, row.bounds)) continue
                 val leftStrip = Rect(
                     (row.bounds.left + row.bounds.width() * SelectorConfig.CATALOG_ROW_BADGE_LEFT_RATIO_START).roundToInt(),
                     row.bounds.top,
@@ -1164,6 +1339,32 @@ class AutomationEngine(
             endYRatio = SelectorConfig.CATALOG_SCROLL_END_Y_RATIO
         )
         gesture.randomActionDelay()
+    }
+
+    /**
+     * 判断目录页中某一章节行是否已在本次运行中达到播放上限（防止退回目录页后再次点进缓存未刷新的旧章节）。
+     */
+    private fun isCatalogRowAlreadyPlayed(snapshot: ScreenSnapshot, targetBounds: Rect): Boolean {
+        if (chapterPlayCounts.isEmpty()) return false
+        val playedTitles = chapterPlayCounts
+            .filterValues { it >= MAX_PLAYS_PER_CHAPTER }
+            .keys
+        if (playedTitles.isEmpty()) return false
+
+        val rowTolerancePx = (targetBounds.height() / 2 + (24 * service.resources.displayMetrics.density).roundToInt())
+            .coerceAtLeast(48)
+        val centerY = targetBounds.centerY()
+
+        return snapshot.nodes.any { node ->
+            !node.bounds.isEmpty &&
+                abs(node.bounds.centerY() - centerY) <= rowTolerancePx &&
+                node.label.isNotEmpty() &&
+                playedTitles.any { played ->
+                    node.label.equals(played, ignoreCase = true) ||
+                        node.label.contains(played, ignoreCase = true) ||
+                        played.contains(node.label, ignoreCase = true) && node.label.length >= 4
+                }
+        }
     }
 
     // ==================== 节点查询与工具方法 ====================

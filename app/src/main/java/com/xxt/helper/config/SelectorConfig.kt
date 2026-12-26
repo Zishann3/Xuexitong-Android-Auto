@@ -14,15 +14,33 @@ object SelectorConfig {
     // ================= 章节详情页 (IN_DETAIL) =================
     const val TASK_POINT_KEYWORD = "任务点"
 
-    /** 测验/答题页关键词（命中且无未完成视频任务时，直接点击下一节跳过） */
+    /** 测验/答题/非视频任务页关键词（全页与标题模糊匹配，命中且无视频正向特征词时直接下滑跳过） */
     val QUIZ_KEYWORDS = listOf(
         "章节测验",
+        "自测题",
+        "自测",
         "随堂练习",
+        "单元测试",
+        "待完成",
+        "由此作答",
         "单选题",
         "多选题",
         "判断题",
+        "填空题",
+        "简答题",
         "提交",
-        "重做"
+        "重做",
+        "作业",
+        "考试"
+    )
+
+    /** 视频页正向特征词（同时出现时避免被标题中的普通词误判为纯测验页） */
+    val VIDEO_CLUE_KEYWORDS = listOf(
+        "观看时长",
+        "总时长",
+        "完成条件",
+        "不可离开",
+        "页面最小化"
     )
 
     /** 「下一节」按钮优先匹配的 viewId（第二阶段根据真实抓包补充） */
@@ -91,6 +109,22 @@ object SelectorConfig {
 
     /** 找不到明确播放控件时，在「任务点」文本下方偏移点击视频封面的默认距离（dp） */
     const val VIDEO_COVER_OFFSET_BELOW_TASK_DP = 110f
+
+    /** 首次点播无响应后，重试点击基于「任务点」bounds.bottom 向下偏移的随机范围（dp，避开顶部讨论卡片） */
+    const val VIDEO_LAUNCH_RETRY_OFFSET_MIN_DP = 250f
+    const val VIDEO_LAUNCH_RETRY_OFFSET_MAX_DP = 350f
+
+    /** 点击播放后等待拉起全屏播放页的校验时长（毫秒） */
+    const val VIDEO_LAUNCH_VERIFY_WAIT_MS = 3_500L
+
+    /** 首次点播失败后等待再次尝试点击的延迟（毫秒） */
+    const val VIDEO_LAUNCH_RETRY_WAIT_MS = 1_500L
+
+    /** 连续点播无响应熔断次数上限（达到后判定为非视频任务并下滑跳过） */
+    const val VIDEO_MAX_PLAY_LAUNCH_FAILS = 2
+
+    /** 详情页下滑查找「下一节」按钮时的最大连续上滑次数 */
+    const val DETAIL_SCROLL_NEXT_MAX_SWIPES = 6
 
     /** 找不到「任务点」节点位置时的视频封面屏幕相对坐标兜底 */
     const val VIDEO_COVER_FALLBACK_X_RATIO = 0.50f
